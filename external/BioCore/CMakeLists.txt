@@ -22,12 +22,16 @@ set( BIOCORE_HEADERS
     include/BioCore/BioModifiers.hpp
     include/BioCore/BioBlueprints.hpp
     include/BioCore/BioEngine.hpp
+    include/BioCore/BioPlasticity.hpp
+    include/BioCore/BioCuratorBrain.hpp
 )
 
 # Private record types of the .cpp files (kept out of include/BioCore).
 set( BIOCORE_PRIVATE_HEADERS
     src/BioModifiersDetail.hpp
     src/BioBlueprintsDetail.hpp
+    src/BioEngineDetail.hpp
+    src/BioCuratorBrainDetail.hpp
 )
 
 set( BIOCORE_SOURCES
@@ -36,6 +40,8 @@ set( BIOCORE_SOURCES
     src/BioModifiers.cpp
     src/BioBlueprints.cpp
     src/BioEngine.cpp
+    src/BioPlasticity.cpp
+    src/BioCuratorBrain.cpp
 )
 
 add_library( wxfortress_biocore STATIC ${BIOCORE_SOURCES} ${BIOCORE_HEADERS} ${BIOCORE_PRIVATE_HEADERS} )
@@ -81,7 +87,9 @@ if( BIOCORE_STANDALONE )
     option( BIOCORE_BUILD_TESTS "Build ut_BioCore in standalone mode" ON )
     set( _biocore_gtest_dir "${CMAKE_CURRENT_SOURCE_DIR}/../googletest" )
     set( _biocore_test_src "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/ut_BioCore.cpp" )
-    if( BIOCORE_BUILD_TESTS AND EXISTS "${_biocore_gtest_dir}/CMakeLists.txt" AND EXISTS "${_biocore_test_src}" )
+    set( _biocore_stage2_src "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/ut_BioCoreStage2.cpp" )
+    if( BIOCORE_BUILD_TESTS AND EXISTS "${_biocore_gtest_dir}/CMakeLists.txt" AND EXISTS "${_biocore_test_src}"
+        AND EXISTS "${_biocore_stage2_src}" )
         enable_testing()
         if( WIN32 )
             set( gtest_force_shared_crt ON CACHE BOOL "Always use msvcrt.dll" FORCE )
@@ -90,7 +98,7 @@ if( BIOCORE_STANDALONE )
         set( BUILD_GMOCK OFF CACHE BOOL "" FORCE )
         add_subdirectory( "${_biocore_gtest_dir}" "${CMAKE_CURRENT_BINARY_DIR}/googletest" )
         include( GoogleTest )
-        add_executable( ut_BioCore "${_biocore_test_src}" )
+        add_executable( ut_BioCore "${_biocore_test_src}" "${_biocore_stage2_src}" )
         target_compile_features( ut_BioCore PRIVATE cxx_std_17 )
         target_link_libraries( ut_BioCore PRIVATE wxfortress_biocore GTest::gtest_main )
         gtest_discover_tests( ut_BioCore DISCOVERY_MODE PRE_TEST )

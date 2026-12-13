@@ -1,10 +1,12 @@
 // BioCore - BioEngine.cpp: synchronous deterministic 3-rate engine.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <numeric>
 
 #include "BioCore/BioEngine.hpp"
+#include "BioEngineDetail.hpp"
 
 namespace BioCore {
 
@@ -15,6 +17,11 @@ uint32_t ratioFor(double period_ms, double dt_ms) noexcept {
     return r < 1 ? 1u : static_cast<uint32_t>(r);
 }
 
+constexpr uint32_t kSnapMagic = 0x4E534542u;   // "BESN"
+constexpr uint32_t kSnapVersion = 1u;
+constexpr uint32_t kSnapMaxStimuli = 1u << 16;
+constexpr uint32_t kSnapMaxWheelSlots = 1u << 22;
+
 } // namespace
 
 BioEngine::BioEngine(const BioEngineConfig& config)
@@ -22,6 +29,9 @@ BioEngine::BioEngine(const BioEngineConfig& config)
       k_(makeConstants(config.profile, config.temperature_K)),
       dt_fast_(config.dt_fast_ms > 0.0 ? config.dt_fast_ms : kDtFastDefault_ms),
       rng_(config.seed) {
+    for (int ion = 0; ion < kIonCount; ++ion) {
+        reservoir_[static_cast<std::size_t>(ion)] = kRestExtra[static_cast<std::size_t>(ion)];
+    }
     recomputeRates();
 }
 
@@ -199,15 +209,17 @@ bool BioEngine::finalize() {
         mods_.type_begin[static_cast<std::size_t>(t) + 1] += mods_.type_begin[static_cast<std::size_t>(t)];
     }
     // Per-segment view.
-    std::vector<uint32_t> seg_count(n + 1, 0u);
-    for (std::size_t j = 0; j < nm; ++j) ++seg_count[mods_.segment[j] + 1];
-    for (std::size_t s = 0; s < n; ++s) seg_count[s + 1] += seg_count[s];
-    std::vector<uint32_t> cursor(seg_count.begin(), seg_count.end() - 1);
-    for (std::size_t j = 0; j < nm; ++j) mods_.seg_index[cursor[mods_.segment[j]]++] = static_cast<uint32_t>(j);
-    for (std::size_t s = 0; s < n; ++s) {
-        hot_.mod_begin[s] = seg_count[s];
-        hot_.mod_end[s] = seg_count[s + 1];
-    }
+    seg_cursor_.assign(n + 1, 0u);
+    rebuildSegmentIndex();
+
+    // Stage 2: constant currents, reverse gather CSR, plasticity state (disabled by default).
+    I_const_.assign(n, 0.0);
+    syn_.post_seg_offset.assign(n + 1, 0u);
+    gather_cursor_.assign(n + 1, 0u);
+    rebuildGatherIndex();
+    plastic_.resize(ns, neurons_.size());
+    plastic_.enabled = false;
+    for (std::size_t k = 0; k < neurons_.size(); ++k) plastic_.soma[k] = neurons_[k].soma;
 
     stim_active_.assign(stimuli_.size(), 0u);
     finalized_ = true;
@@ -229,7 +241,7 @@ void BioEngine::recomputeRates() {
         syn_.delay_ticks[i] = static_cast<int64_t>(std::llround(syn_.delay_ms[i] / dt_fast_));
         max_ticks = (std::max)(max_ticks, syn_.delay_ticks[i]);
     }
-    wheel_.configure(static_cast<uint32_t>(max_ticks), 8u);
+    wheel_.configure(static_cast<uint32_t>(max_ticks), cfg_.delay_slot_capacity);
 }
 
 bool BioEngine::setDtFast(double dt_ms) {
@@ -248,6 +260,27 @@ void BioEngine::addCurrentStimulus(uint32_t seg, double amplitude_pA, double sta
     if (!std::isfinite(amplitude_pA) || !std::isfinite(start_ms) || !(duration_ms > 0.0)) return;
     stimuli_.push_back(CurrentStimulus{seg, amplitude_pA, start_ms, start_ms + duration_ms});
     stim_active_.push_back(0u);
+}
+
+void BioEngine::clearCurrentStimuli() noexcept {
+    stimuli_.clear();
+    stim_active_.clear();
+}
+
+bool BioEngine::setConstantCurrent(uint32_t seg, double current_pA) noexcept {
+    if (!finalized_ || seg >= I_const_.size() || !std::isfinite(current_pA)) return false;
+    if (I_const_[seg] != current_pA) {
+        I_const_[seg] = current_pA;
+        force_smoothing_ = true;   // stimulus edge
+    }
+    return true;
+}
+
+void BioEngine::clearConstantCurrents() noexcept {
+    for (std::size_t s = 0; s < I_const_.size(); ++s) {
+        if (I_const_[s] != 0.0) force_smoothing_ = true;
+        I_const_[s] = 0.0;
+    }
 }
 
 void BioEngine::injectIon(uint32_t seg, int ion, double amount_mM, bool extracellular) {
@@ -272,6 +305,7 @@ KernelContext BioEngine::makeContext(Tier tier, double dt_ms) {
     ctx.cold = &cold_;
     ctx.mods = &mods_;
     ctx.syn = &syn_;
+    ctx.plastic = &plastic_;
     ctx.rng = &rng_;
     ctx.setConstants(k_);
     ctx.tier = tier;
@@ -315,6 +349,7 @@ bool BioEngine::runKernels(Tier tier, double dt_ms) {
         const uint32_t e = mods_.typeEnd(static_cast<uint8_t>(t));
         if (e > b) fn(ctx, b, e);
     }
+    if (tier == Tier::Medium && kernels_.synapse_medium != nullptr && syn_.count != 0) kernels_.synapse_medium(ctx);
     if (tier == Tier::Slow && kernels_.synapse_slow != nullptr && syn_.count != 0) kernels_.synapse_slow(ctx);
     return ctx.discontinuity;
 }
@@ -382,7 +417,8 @@ void BioEngine::boutonStep(uint32_t s, double dt_ms, bool allow_release) {
     ca_o += n_out / vex;
 
     if (!allow_release) return;
-    const double rate = kReleaseRateMax_per_ms * hill(ca * kMmToUm, kSytKd_uM, kSytHill);
+    // release_scale: presynaptic (retrograde eCB-LTD) scaling of the fusion rate; 1.0 is exact.
+    const double rate = kReleaseRateMax_per_ms * hill(ca * kMmToUm, kSytKd_uM, kSytHill) * syn_.release_scale[s];
     const double released = syn_.RRP[s] * -bioExpm1(-rate * dt_ms);
     if (!(released > 1e-12)) return;
     syn_.RRP[s] -= released;
@@ -395,7 +431,7 @@ void BioEngine::updateActiveSynapsesFast() {
     syn_.active_count = 0;
     ++bouton_epoch_now_;   // new V^n: presynaptic bouton terms are recomputed on first use
     for (std::size_t i = 0; i < syn_.count; ++i) {
-        if (syn_.type[i] != SYNAPSE_TYPE_CHEMICAL) continue;
+        if (syn_.type[i] != SYNAPSE_TYPE_CHEMICAL || syn_.syn_enabled[i] == 0u) continue;
         const bool active = hot_.V_m[syn_.pre_seg[i]] > kActiveSynVPre_mV ||
                             syn_.bouton_Ca[i] > kActiveSynCaFactor * kBoutonCaRest_mM ||
                             syn_.cleft_nt[i] > kActiveSynCleftMin_mM;
@@ -410,7 +446,8 @@ void BioEngine::updateActiveSynapsesFast() {
 
 void BioEngine::deliverDelayedTransmitter() {
     wheel_.drain(fast_step_counter_, [this](const DelayWheel::Event& ev) {
-        syn_.cleft_nt[ev.synapse] += ev.amount;
+        // Cancelled events (pruned / rebound slots) and disabled slots are delivered nowhere.
+        if (ev.synapse < syn_.count && syn_.syn_enabled[ev.synapse] != 0u) syn_.cleft_nt[ev.synapse] += ev.amount;
     });
     if (clear_dt_key_ != dt_fast_) {
         clear_dt_key_ = dt_fast_;
@@ -434,7 +471,14 @@ void BioEngine::stepFast() {
     bool smooth = force_smoothing_;
 
     // 1. Stimuli (evaluated at the step midpoint; edges trigger Rannacher smoothing).
-    hot_.I_ext.fill(0.0);
+    std::copy(I_const_.begin(), I_const_.end(), hot_.I_ext.begin());
+    // Ionic tonic drive: the inward current enters as Na+, an outward one leaves as K+ (outward-positive
+    // partial current -I, committed with the same conservative transfer as every channel flux).
+    for (std::size_t s = 0; s < I_const_.size(); ++s) {
+        const double I = I_const_[s];
+        if (I == 0.0) continue;
+        commitIonFlux(hot_, s, I > 0.0 ? ION_NA : ION_K, -I, dt, k_.F);
+    }
     const double t_mid = t_ms_ + 0.5 * dt;
     for (std::size_t i = 0; i < stimuli_.size(); ++i) {
         const CurrentStimulus& st = stimuli_[i];
@@ -517,7 +561,7 @@ void BioEngine::mediumTier() {
     const double spine_decay = expDecay(dt_med, kSpineCaTau_ms);
     ++bouton_epoch_now_;   // bouton terms are recomputed from the current state
     for (std::size_t i = 0; i < syn_.count; ++i) {
-        if (syn_.type[i] != SYNAPSE_TYPE_CHEMICAL) continue;
+        if (syn_.type[i] != SYNAPSE_TYPE_CHEMICAL || syn_.syn_enabled[i] == 0u) continue;
         // Vesicle priming.
         syn_.RRP[i] += (syn_.RRP_max[i] - syn_.RRP[i]) * -bioExpm1(-syn_.RRP_recovery[i] * dt_med);
         // Spine Ca2+ strictly from the exact accumulated Ca2+ receptor current (fC, outward +).
@@ -536,6 +580,21 @@ void BioEngine::mediumTier() {
     }
     if (syn_.count != 0) ++syn_.spine_avg_samples;
 
+    if (cfg_.ecs_reservoir_volume_um3 > 0.0 && cfg_.ecs_reservoir_tau_ms > 0.0) {
+        // Conservative shell <-> reservoir exchange: the amount one side gains the other loses.
+        const double f = -bioExpm1(-dt_med / cfg_.ecs_reservoir_tau_ms);
+        const double inv_res = 1.0 / cfg_.ecs_reservoir_volume_um3;
+        for (std::size_t s = 0; s < hot_.count; ++s) {
+            const double ve = hot_.vol_extra[s];
+            for (int ion = 0; ion < kIonCount; ++ion) {
+                double& c = hot_.extra(s, ion);
+                double& r = reservoir_[static_cast<std::size_t>(ion)];
+                const double n = (r - c) * f * ve * cfg_.ecs_reservoir_volume_um3 / (ve + cfg_.ecs_reservoir_volume_um3);
+                c += n * hot_.vol_extra_inv[s];
+                r -= n * inv_res;
+            }
+        }
+    }
     if (cfg_.ecs_bath_relaxation) {
         const double f = -bioExpm1(-dt_med / cfg_.ecs_bath_tau_ms);
         for (std::size_t s = 0; s < hot_.count; ++s) {
@@ -587,7 +646,8 @@ uint32_t BioEngine::advanceGameTick() {
 // ---------------------------------------------------------------------------
 double BioEngine::totalAmount(int ion) const noexcept {
     if (ion < 0 || ion >= kIonCount) return 0.0;
-    double sum = 0.0;
+    double sum = cfg_.ecs_reservoir_volume_um3 > 0.0
+                     ? cfg_.ecs_reservoir_volume_um3 * reservoir_[static_cast<std::size_t>(ion)] : 0.0;
     for (std::size_t s = 0; s < hot_.count; ++s) {
         sum += hot_.vol[s] * hot_.intra(s, ion) + hot_.vol_extra[s] * hot_.extra(s, ion);
     }
@@ -596,6 +656,16 @@ double BioEngine::totalAmount(int ion) const noexcept {
             if (syn_.type[i] == SYNAPSE_TYPE_CHEMICAL) sum += syn_.bouton_Ca[i] * kBoutonVolume_um3;
         }
     }
+    return sum;
+}
+
+double BioEngine::conservedAmount(int ion) const noexcept {
+    double sum = totalAmount(ion);
+    if (ion != ION_CA) return sum;
+    for (uint32_t i = mods_.typeBegin(MOD_CA_BUFFER); i < mods_.typeEnd(MOD_CA_BUFFER); ++i) {
+        sum += mods_.stateOf(i)[0] * hot_.vol[mods_.segment[i]];
+    }
+    for (std::size_t s = 0; s < hot_.count; ++s) sum += kErVolumeFraction * hot_.vol[s] * cold_[s].ER_Ca2;
     return sum;
 }
 
@@ -611,6 +681,359 @@ bool BioEngine::hasNonFinite() const noexcept {
             !std::isfinite(syn_.spine_Ca[i]) || !std::isfinite(syn_.RRP[i])) return true;
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: dynamic synapse pool
+// ---------------------------------------------------------------------------
+void BioEngine::rebuildSegmentIndex() noexcept {
+    // Counting sort of the modifiers by segment, stable in pool order (deterministic).
+    const std::size_t n = hot_.count;
+    for (std::size_t s = 0; s <= n; ++s) seg_cursor_[s] = 0u;
+    for (std::size_t j = 0; j < mods_.count; ++j) ++seg_cursor_[mods_.segment[j] + 1];
+    for (std::size_t s = 0; s < n; ++s) seg_cursor_[s + 1] += seg_cursor_[s];
+    for (std::size_t s = 0; s < n; ++s) {
+        hot_.mod_begin[s] = seg_cursor_[s];
+        hot_.mod_end[s] = seg_cursor_[s + 1];
+    }
+    for (std::size_t j = 0; j < mods_.count; ++j) {
+        mods_.seg_index[seg_cursor_[mods_.segment[j]]++] = static_cast<uint32_t>(j);
+    }
+}
+
+void BioEngine::rebuildGatherIndex() noexcept {
+    const std::size_t n = hot_.count;
+    uint32_t* off = syn_.post_seg_offset.data();
+    for (std::size_t g = 0; g <= n; ++g) off[g] = 0u;
+    for (std::size_t i = 0; i < syn_.count; ++i) {
+        if (syn_.type[i] == SYNAPSE_TYPE_CHEMICAL && syn_.syn_enabled[i] != 0u) ++off[syn_.post_seg[i] + 1];
+    }
+    for (std::size_t g = 0; g < n; ++g) off[g + 1] += off[g];
+    for (std::size_t g = 0; g <= n; ++g) gather_cursor_[g] = off[g];
+    for (std::size_t i = 0; i < syn_.count; ++i) {
+        if (syn_.type[i] != SYNAPSE_TYPE_CHEMICAL || syn_.syn_enabled[i] == 0u) continue;
+        syn_.post_seg_syn_idx[gather_cursor_[syn_.post_seg[i]]++] = static_cast<uint32_t>(i);
+    }
+    syn_.gather_count = off[n];
+}
+
+void BioEngine::returnBoutonCalcium(uint32_t s) noexcept {
+    // The bouton microdomain is part of totalAmount(ION_CA): move its excess over rest back to the
+    // extracellular shell it was drawn from (same arithmetic as the clearance in boutonStep()).
+    const uint32_t pre = syn_.pre_seg[s];
+    const double n_excess = (syn_.bouton_Ca[s] - kBoutonCaRest_mM) * kBoutonVolume_um3;
+    syn_.bouton_Ca[s] = kBoutonCaRest_mM;
+    if (n_excess != 0.0) hot_.extra(pre, ION_CA) += n_excess / hot_.vol_extra[pre];
+}
+
+bool BioEngine::setSynapseEnabled(uint32_t s, bool enabled) noexcept {
+    if (!finalized_ || s >= syn_.count || syn_.type[s] != SYNAPSE_TYPE_CHEMICAL) return false;
+    syn_.syn_enabled[s] = enabled ? 1u : 0u;
+    syn_was_active_[s] = 0u;
+    rebuildGatherIndex();
+    return true;
+}
+
+bool BioEngine::retireSynapse(uint32_t s) noexcept {
+    if (!finalized_ || s >= syn_.count || syn_.type[s] != SYNAPSE_TYPE_CHEMICAL) return false;
+    returnBoutonCalcium(s);
+    syn_.cleft_nt[s] = 0.0;
+    syn_.spine_ICa_accum[s] = 0.0;
+    syn_.syn_enabled[s] = 0u;
+    syn_was_active_[s] = 0u;
+    for (std::size_t j = 0; j < mods_.count; ++j) {
+        if (mods_.synapse[j] == s) mods_.stateOf(j)[Mech::RECEPTOR_STATE_ACT] = 0.0;
+    }
+    wheel_.cancelSynapse(s);
+    rebuildGatherIndex();
+    return true;
+}
+
+bool BioEngine::rebindSynapse(uint32_t s, uint32_t new_pre, uint32_t new_post, double weight,
+                              double delay_ms) noexcept {
+    if (!finalized_ || s >= syn_.count || syn_.type[s] != SYNAPSE_TYPE_CHEMICAL || new_pre >= hot_.count ||
+        new_post >= hot_.count || !std::isfinite(weight) || !std::isfinite(delay_ms) || delay_ms < 0.0 ||
+        delay_ms > cfg_.max_synaptic_delay_ms) {
+        return false;
+    }
+    const int64_t ticks = static_cast<int64_t>(std::llround(delay_ms / dt_fast_));
+    if (ticks < 0 || ticks >= static_cast<int64_t>(wheel_.slots())) return false;
+    returnBoutonCalcium(s);   // exact Ca2+ bookkeeping even if the slot was still live
+    wheel_.cancelSynapse(s);
+    syn_.pre_seg[s] = new_pre;
+    syn_.post_seg[s] = new_post;
+    syn_.delay_ms[s] = delay_ms;
+    syn_.delay_ticks[s] = ticks;
+    syn_.weight[s] = weight;
+    clear_tau_key_[s] = std::numeric_limits<double>::quiet_NaN();
+    // Fresh synapse state.
+    const double Vb = hot_.V_m[new_pre];
+    syn_.RRP[s] = syn_.RRP_max[s];
+    syn_.bouton_cav_m[s] = boltzmannAct(Vb, kCav21MVhalf_mV, kCav21MK_mV);
+    syn_.bouton_cav_h[s] = boltzmannInact(Vb, kCav21HVhalf_mV, kCav21HK_mV);
+    syn_.spine_Ca[s] = kSpineCaRest_mM;
+    syn_.spine_Ca_avg_accum[s] = 0.0;
+    syn_.spine_ICa_accum[s] = 0.0;
+    syn_.spine_camkii[s] = 0.0;
+    syn_.spine_calcineurin[s] = 0.0;
+    syn_.elig_ltp[s] = 0.0;
+    syn_.elig_ltd[s] = 0.0;
+    syn_.syn_tag[s] = 0.0;
+    syn_.rho[s] = 0.0;
+    syn_.cleft_nt[s] = 0.0;
+    syn_was_active_[s] = 0u;
+    for (std::size_t j = 0; j < mods_.count; ++j) {
+        if (mods_.synapse[j] != s) continue;
+        mods_.segment[j] = new_post;
+        initModifierState(mods_.type[j], mods_.stateOf(j));
+    }
+    rebuildSegmentIndex();
+    rebuildGatherIndex();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: snapshots
+// ---------------------------------------------------------------------------
+void BioEngine::captureEngineSnapshot(std::vector<uint8_t>& out) const {
+    detail::SnapWriter w(out);
+    const std::size_t n = hot_.count, nm = mods_.count, ns = syn_.count, nn = neurons_.size();
+    w.u32(kSnapMagic);
+    w.u32(kSnapVersion);
+    w.u32(static_cast<uint32_t>(n));
+    w.u32(static_cast<uint32_t>(nm));
+    w.u32(static_cast<uint32_t>(ns));
+    w.u32(static_cast<uint32_t>(nn));
+    // Clocks, counters, BioRng, smoothing flag.
+    w.f64(dt_fast_);
+    w.f64(t_ms_);
+    w.u64(fast_step_counter_);
+    w.u64(game_tick_);
+    w.u64(medium_steps_);
+    w.u64(slow_steps_);
+    w.u8(force_smoothing_ ? 1u : 0u);
+    for (uint64_t v : rng_.s) w.u64(v);
+    // Segments.
+    w.f64s(hot_.V_m.data(), n);
+    w.f64s(hot_.intra_ions.data(), n * kIonCount);
+    w.f64s(hot_.extra_ions.data(), n * kIonCount);
+    w.f64s(I_const_.data(), n);
+    w.f64s(reservoir_.data(), kIonCount);
+    w.f64s(hot_.I_buffer.data(), n);   // last step's membrane current (exported by .bion v14 bodies)
+    for (const SegmentCold& c : cold_) {
+        w.f64(c.ATP_level);
+        w.f64(c.ER_Ca2);
+        w.f64(c.transcription_signal);
+        w.f64s(c.intra_nt.data(), kNtCount);
+        w.f64s(c.neurotransmitter.data(), kNtCount);
+    }
+    // Modifiers (types and synapse bindings are structure checks).
+    w.u8s(mods_.type.data(), nm);
+    w.u32s(mods_.synapse.data(), nm);
+    w.u32s(mods_.segment.data(), nm);
+    w.f64s(mods_.density.data(), nm);
+    w.f64s(mods_.state.data(), nm * kMaxStateVars);
+    // Synapses.
+    w.u8s(syn_.type.data(), ns);
+    w.u8s(syn_.nt.data(), ns);
+    w.u32s(syn_.pre_seg.data(), ns);
+    w.u32s(syn_.post_seg.data(), ns);
+    const AlignedBuffer<double>* const syn_f64[] = {
+        &syn_.weight, &syn_.delay_ms, &syn_.RRP, &syn_.RRP_max, &syn_.RRP_recovery, &syn_.bouton_Ca,
+        &syn_.bouton_cav_m, &syn_.bouton_cav_h, &syn_.spine_Ca, &syn_.spine_Ca_avg_accum, &syn_.spine_ICa_accum,
+        &syn_.spine_camkii, &syn_.spine_calcineurin, &syn_.elig_ltp, &syn_.elig_ltd, &syn_.syn_tag, &syn_.rho,
+        &syn_.cleft_nt, &syn_.tau_clearance, &syn_.g_gap, &syn_.release_scale};
+    for (const AlignedBuffer<double>* a : syn_f64) w.f64s(a->data(), ns);
+    w.u8s(syn_.syn_enabled.data(), ns);
+    w.u8s(syn_was_active_.data(), ns);
+    w.u32(syn_.spine_avg_samples);
+    // Timed stimuli.
+    w.u32(static_cast<uint32_t>(stimuli_.size()));
+    for (std::size_t i = 0; i < stimuli_.size(); ++i) {
+        w.u32(stimuli_[i].segment);
+        w.f64(stimuli_[i].amplitude_pA);
+        w.f64(stimuli_[i].start_ms);
+        w.f64(stimuli_[i].end_ms);
+        w.u8(stim_active_[i]);
+    }
+    // DelayWheel: pending events per slot, in delivery order.
+    w.u32(wheel_.slots());
+    for (uint32_t sl = 0; sl < wheel_.slots(); ++sl) {
+        const uint32_t c = wheel_.countAt(sl);
+        w.u32(c);
+        for (uint32_t i = 0; i < c; ++i) {
+            w.u32(wheel_.eventAt(sl, i).synapse);
+            w.f64(wheel_.eventAt(sl, i).amount);
+        }
+    }
+    // PlasticitySoA.
+    const PlasticitySoA& P = plastic_;
+    w.u8(P.enabled ? 1u : 0u);
+    w.f64s(P.w_init.data(), ns);
+    w.f64s(P.w_late.data(), ns);
+    w.f64s(P.dw_early.data(), ns);
+    w.f64s(P.ecb_ltd.data(), ns);
+    w.f64s(P.glu_integral.data(), ns);
+    w.u8s(P.flags.data(), ns);
+    w.u8s(P.weak_rounds.data(), ns);
+    w.u32s(P.soma.data(), nn);
+    w.u32s(P.spike_window.data(), nn);
+    w.f64s(P.rate_ema_hz.data(), nn);
+    w.f64s(P.rate_target_hz.data(), nn);
+    w.f64s(P.w_exc_cap.data(), nn);
+    w.f64s(P.coact.data(), nn * nn);
+}
+
+bool BioEngine::restoreEngineSnapshot(const uint8_t* data, std::size_t size) {
+    if (!finalized_ || data == nullptr) return false;
+    if (!transferSnapshot(data, size, false)) return false;   // validate everything first
+    return transferSnapshot(data, size, true);
+}
+
+bool BioEngine::transferSnapshot(const uint8_t* data, std::size_t size, bool apply) {
+    detail::SnapReader r(data, size, apply);
+    const std::size_t n = hot_.count, nm = mods_.count, ns = syn_.count, nn = neurons_.size();
+    const uint32_t n32 = static_cast<uint32_t>(n), ns32 = static_cast<uint32_t>(ns);
+    uint32_t magic = 0, version = 0, cn = 0, cnm = 0, cns = 0, cnn = 0;
+    if (!r.u32(magic) || !r.u32(version) || !r.u32(cn) || !r.u32(cnm) || !r.u32(cns) || !r.u32(cnn)) return false;
+    if (magic != kSnapMagic || version != kSnapVersion || cn != n || cnm != nm || cns != ns || cnn != nn) return false;
+
+    double dt = 0.0, t = 0.0;
+    uint64_t fsc = 0, gt = 0, ms = 0, ss = 0;
+    uint8_t smooth = 0;
+    std::array<uint64_t, 4> rng{};
+    if (!r.f64(dt) || !r.f64(t) || !r.u64(fsc) || !r.u64(gt) || !r.u64(ms) || !r.u64(ss) || !r.u8(smooth)) return false;
+    for (uint64_t& v : rng) {
+        if (!r.u64(v)) return false;
+    }
+    if (!(dt > 0.0) || dt > 0.1 || smooth > 1u || t < 0.0) return false;
+    if (apply) {
+        if (dt != dt_fast_) {
+            dt_fast_ = dt;
+            recomputeRates();   // tier ratios, pacer, delay ticks and wheel slots for this dt
+        }
+        t_ms_ = t;
+        fast_step_counter_ = fsc;
+        game_tick_ = gt;
+        medium_steps_ = ms;
+        slow_steps_ = ss;
+        force_smoothing_ = smooth != 0u;
+        setRngState(rng);
+    }
+
+    // Segments. Domain bounds: concentrations (intra, extra, reservoir) are finite and >= 0.
+    constexpr double kFiniteMax = std::numeric_limits<double>::max();
+    if (!r.f64s(hot_.V_m.data(), n) || !r.f64sIn(hot_.intra_ions.data(), n * kIonCount, 0.0, kFiniteMax) ||
+        !r.f64sIn(hot_.extra_ions.data(), n * kIonCount, 0.0, kFiniteMax) || !r.f64s(I_const_.data(), n) ||
+        !r.f64sIn(reservoir_.data(), kIonCount, 0.0, kFiniteMax) || !r.f64s(hot_.I_buffer.data(), n)) {
+        return false;
+    }
+    for (SegmentCold& c : cold_) {
+        if (!r.f64s(&c.ATP_level, 1) || !r.f64s(&c.ER_Ca2, 1) || !r.f64s(&c.transcription_signal, 1) ||
+            !r.f64s(c.intra_nt.data(), kNtCount) || !r.f64s(c.neurotransmitter.data(), kNtCount)) {
+            return false;
+        }
+    }
+    // Modifiers.
+    if (!r.expectU8s(mods_.type.data(), nm) || !r.expectU32s(mods_.synapse.data(), nm) ||
+        !r.u32s(mods_.segment.data(), nm, n32, false) || !r.f64s(mods_.density.data(), nm) ||
+        !r.f64s(mods_.state.data(), nm * kMaxStateVars)) {
+        return false;
+    }
+    // Synapses.
+    if (!r.expectU8s(syn_.type.data(), ns) || !r.expectU8s(syn_.nt.data(), ns) ||
+        !r.u32s(syn_.pre_seg.data(), ns, n32, false) || !r.u32s(syn_.post_seg.data(), ns, n32, false)) {
+        return false;
+    }
+    AlignedBuffer<double>* const syn_f64[] = {
+        &syn_.weight, &syn_.delay_ms, &syn_.RRP, &syn_.RRP_max, &syn_.RRP_recovery, &syn_.bouton_Ca,
+        &syn_.bouton_cav_m, &syn_.bouton_cav_h, &syn_.spine_Ca, &syn_.spine_Ca_avg_accum, &syn_.spine_ICa_accum,
+        &syn_.spine_camkii, &syn_.spine_calcineurin, &syn_.elig_ltp, &syn_.elig_ltd, &syn_.syn_tag, &syn_.rho,
+        &syn_.cleft_nt, &syn_.tau_clearance, &syn_.g_gap, &syn_.release_scale};
+    for (AlignedBuffer<double>* a : syn_f64) {
+        // Delays stay inside [0, max_synaptic_delay_ms], so the wheel has ceil(max / dt) + 1 slots;
+        // weights are >= 0 and cleft clearance time constants > 0.
+        double lo = -kFiniteMax, hi = kFiniteMax;   // finite
+        if (a == &syn_.delay_ms) hi = cfg_.max_synaptic_delay_ms;
+        if (a == &syn_.delay_ms || a == &syn_.weight) lo = 0.0;
+        if (a == &syn_.tau_clearance) lo = std::numeric_limits<double>::min();
+        if (!r.f64sIn(a->data(), ns, lo, hi)) return false;
+    }
+    if (!r.u8s(syn_.syn_enabled.data(), ns, 1u) || !r.u8s(syn_was_active_.data(), ns, 1u)) return false;
+    uint32_t samples = 0;
+    if (!r.u32(samples)) return false;
+    if (apply) syn_.spine_avg_samples = samples;
+
+    // Timed stimuli (restored allocation-free up to the current capacity, else they grow once).
+    uint32_t n_stim = 0;
+    if (!r.u32(n_stim) || n_stim > kSnapMaxStimuli) return false;
+    if (apply) {
+        stimuli_.clear();
+        stim_active_.clear();
+    }
+    for (uint32_t i = 0; i < n_stim; ++i) {
+        uint32_t seg = 0;
+        double amp = 0.0, start = 0.0, end = 0.0;
+        uint8_t act = 0;
+        if (!r.u32(seg) || !r.f64(amp) || !r.f64(start) || !r.f64(end) || !r.u8(act)) return false;
+        if (seg >= n32 || act > 1u) return false;
+        if (apply) {
+            stimuli_.push_back(CurrentStimulus{seg, amp, start, end});
+            stim_active_.push_back(act);
+        }
+    }
+
+    // DelayWheel. With every delay <= max_synaptic_delay_ms, recomputeRates() gives exactly
+    // ceil(max_synaptic_delay_ms / dt) + 1 slots for the snapshot dt.
+    uint32_t slots = 0;
+    if (!r.u32(slots) || slots > kSnapMaxWheelSlots) return false;
+    const double expect_slots = std::ceil(cfg_.max_synaptic_delay_ms / dt) + 1.0;
+    if (static_cast<double>(slots) != expect_slots) return false;
+    if (apply) {
+        recomputeRates();
+        if (slots != wheel_.slots()) return false;   // cannot happen after a successful dry run
+        wheel_.clearPending();
+    }
+    for (uint32_t sl = 0; sl < slots; ++sl) {
+        uint32_t c = 0;
+        if (!r.u32(c) || c > ns32) return false;
+        for (uint32_t i = 0; i < c; ++i) {
+            uint32_t syn = 0;
+            double amount = 0.0;
+            if (!r.u32(syn) || !r.f64(amount)) return false;
+            if (!(syn < ns32 || syn == kInvalidIndex)) return false;
+            if (apply && !wheel_.appendRaw(sl, DelayWheel::Event{syn, amount})) return false;
+        }
+    }
+
+    // PlasticitySoA.
+    PlasticitySoA& P = plastic_;
+    uint8_t en = 0;
+    if (!r.u8(en) || en > 1u) return false;
+    if (apply) P.enabled = en != 0u;
+    if (!r.f64s(P.w_init.data(), ns) || !r.f64s(P.w_late.data(), ns) || !r.f64s(P.dw_early.data(), ns) ||
+        !r.f64s(P.ecb_ltd.data(), ns) || !r.f64s(P.glu_integral.data(), ns) || !r.u8s(P.flags.data(), ns, 0xFFu) ||
+        !r.u8s(P.weak_rounds.data(), ns, 0xFFu) || !r.u32s(P.soma.data(), nn, n32, true) ||
+        !r.u32s(P.spike_window.data(), nn, 0xFFFFFFFFu, false) || !r.f64s(P.rate_ema_hz.data(), nn) ||
+        !r.f64s(P.rate_target_hz.data(), nn) || !r.f64s(P.w_exc_cap.data(), nn) ||
+        !r.f64s(P.coact.data(), nn * nn)) {
+        return false;
+    }
+    if (!r.atEnd()) return false;
+
+    if (apply) {
+        // Derived state: per-segment modifier view, gather CSR, delay ticks, caches.
+        rebuildSegmentIndex();
+        rebuildGatherIndex();
+        for (std::size_t i = 0; i < ns; ++i) {
+            syn_.delay_ticks[i] = static_cast<int64_t>(std::llround(syn_.delay_ms[i] / dt_fast_));
+        }
+        std::fill(clear_tau_key_.begin(), clear_tau_key_.end(), std::numeric_limits<double>::quiet_NaN());
+        clear_dt_key_ = -1.0;
+        bouton_decay_ = {};
+        ++bouton_epoch_now_;
+    }
+    return true;
 }
 
 } // namespace BioCore

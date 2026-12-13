@@ -12,6 +12,14 @@
 // 120 Hz pacing: advanceGameTick() runs an integer Bresenham schedule ([334, 333, 333] at
 // 0.025 ms, [167, 167, 166] at 0.05 ms) so 3 game ticks are exactly 25 ms of biological time.
 // The persistent fast_step_counter is never reset at game tick boundaries.
+//
+// Stage 2 (all off / neutral by default, so Stage 1 networks run bit-identically):
+//   * allocation-free dynamic synapse pool: syn_enabled mask, retireSynapse() (exact Ca2+
+//     return), rebindSynapse(), reverse gather CSR (post segment -> synapses);
+//   * presynaptic release_scale (retrograde eCB-LTD) applied to the vesicle fusion rate;
+//   * per-segment ionic constant currents (setConstantCurrent) that never grow the stimulus list;
+//   * synapse_medium kernel hook and the engine-owned PlasticitySoA;
+//   * bit-exact engine snapshots (state, counters, BioRng, DelayWheel, smoothing flag).
 #pragma once
 
 #include <array>
@@ -40,7 +48,14 @@ struct BioEngineConfig {
     bool gate_tables = true;            // Rush-Larsen voltage lookup tables (false: exact formulas)
     bool ecs_bath_relaxation = false;   // open-system ECS relaxation (off for conservation tests)
     double ecs_bath_tau_ms = 2000.0;
+    // Stage 2 conservative alternative to the bath: a finite, well-mixed extracellular reservoir
+    // (the bulk tissue ECS, um^3; 0 = off) that every extracellular shell exchanges with at the
+    // medium tier with time constant ecs_reservoir_tau_ms. The reservoir is part of totalAmount(),
+    // so the system stays closed and every species exactly conserved.
+    double ecs_reservoir_volume_um3 = 0.0;
+    double ecs_reservoir_tau_ms = 500.0;
     double max_synaptic_delay_ms = 20.0;
+    uint32_t delay_slot_capacity = 8;   // initial events per delay-wheel slot (grows on demand)
 };
 
 struct SegmentSpec {
@@ -104,6 +119,17 @@ public:
 
     // ---- Stimuli ----------------------------------------------------------
     void addCurrentStimulus(uint32_t seg, double amplitude_pA, double start_ms, double duration_ms);
+    // Removes every timed stimulus (keeps the list capacity: no allocation on the next add).
+    void clearCurrentStimuli() noexcept;
+    // Constant injected current per segment (pA, inward positive), added to the timed stimuli on
+    // every fast step. A changed value is a stimulus edge (Rannacher smoothing on the next step).
+    // Unlike the (non-ionic) timed stimuli it is an ionic tonic drive: a depolarizing value is
+    // carried by Na+ entering from the segment's extracellular shell, a hyperpolarizing one by K+
+    // leaving into it, so a sustained drive reaches a pump-balanced steady state in a closed system
+    // and every species stays exactly conserved.
+    bool setConstantCurrent(uint32_t seg, double current_pA) noexcept;
+    double constantCurrent(uint32_t seg) const noexcept { return seg < I_const_.size() ? I_const_[seg] : 0.0; }
+    void clearConstantCurrents() noexcept;
     void injectIon(uint32_t seg, int ion, double amount_mM, bool extracellular);
     void injectLigand(uint32_t seg, int nt, double amount_mM, bool intracellular);
 
@@ -134,6 +160,13 @@ public:
 
     // Total amount (mM * um^3) of an ion species: sum_i (Vol_i c_in + Vol_ex_i c_ex).
     double totalAmount(int ion) const noexcept;
+    // Conserved total (Stage 2): totalAmount plus, for Ca2+, the Ca-buffer bound pool and the ER
+    // store (kErVolumeFraction * vol * ER_Ca2), the two intracellular reservoirs the kernels move
+    // Ca2+ into. Exact under every Stage 1 / Stage 2 kernel with the ECS bath relaxation off.
+    double conservedAmount(int ion) const noexcept;
+    double reservoirConcentration(int ion) const noexcept {
+        return ion >= 0 && ion < kIonCount ? reservoir_[static_cast<std::size_t>(ion)] : 0.0;
+    }
     bool hasNonFinite() const noexcept;
 
     // Direct state access for tests, blueprints and the game bridge.
@@ -147,6 +180,44 @@ public:
     const SynapseHotCSR& synapses() const noexcept { return syn_; }
     const HinesTopology& topology() const noexcept { return topo_; }
     const DelayWheel& delayWheel() const noexcept { return wheel_; }
+    uint32_t neuronSoma(uint32_t neuron) const noexcept {
+        return neuron < neurons_.size() ? neurons_[neuron].soma : kInvalidIndex;
+    }
+    PlasticitySoA& plasticity() noexcept { return plastic_; }
+    const PlasticitySoA& plasticity() const noexcept { return plastic_; }
+
+    // ---- Stage 2 dynamic synapse pool (call between fast steps, never from a kernel) -----------
+    // Every operation is allocation-free and rebuilds the reverse gather CSR.
+    bool setSynapseEnabled(uint32_t s, bool enabled) noexcept;
+    // Prunes a chemical synapse: returns the bouton Ca2+ excess (bouton_Ca - rest) * V_bouton
+    // exactly to the extracellular shell of its presynaptic segment, resets bouton Ca2+, cleft,
+    // spine current accumulator and receptor activation, cancels in-flight transmitter and
+    // disables the slot.
+    bool retireSynapse(uint32_t s) noexcept;
+    // Moves a chemical synapse slot to a new pre/post pair: updates pre_seg / post_seg / delay /
+    // weight, re-binds its receptors to new_post (mods_.segment), rebuilds the per-segment
+    // modifier view (type_begin is unchanged) and resets the slot to a fresh synapse (full RRP,
+    // resting bouton and spine, receptors at their default state). The enabled flag is kept.
+    bool rebindSynapse(uint32_t s, uint32_t new_pre, uint32_t new_post, double weight, double delay_ms) noexcept;
+    std::size_t enabledSynapseCount() const noexcept { return syn_.gather_count; }
+
+    // ---- Stage 2 serialization hooks ------------------------------------------------------------
+    std::array<uint64_t, 4> rngState() const noexcept {
+        return {rng_.s[0], rng_.s[1], rng_.s[2], rng_.s[3]};
+    }
+    void setRngState(const std::array<uint64_t, 4>& st) noexcept {
+        for (std::size_t i = 0; i < 4; ++i) rng_.s[i] = st[i];
+    }
+    bool forceSmoothingPending() const noexcept { return force_smoothing_; }
+    BioRng& rng() noexcept { return rng_; }
+    // Appends a little-endian f64 snapshot of every dynamic quantity (segments, modifiers,
+    // synapses, stimuli, constant currents, DelayWheel, PlasticitySoA, clocks, BioRng and the
+    // smoothing flag) to `out`.
+    void captureEngineSnapshot(std::vector<uint8_t>& out) const;
+    // Restores a snapshot taken from an engine built the same way (same counts and mechanism
+    // types). Everything is validated first (sizes, finiteness, index bounds); on failure the
+    // engine is left unchanged and false is returned.
+    bool restoreEngineSnapshot(const uint8_t* data, std::size_t size);
 
 private:
     struct NeuronRecord {
@@ -170,6 +241,10 @@ private:
     void slowTier();
     KernelContext makeContext(Tier tier, double dt_ms);
     void boutonStep(uint32_t s, double dt_ms, bool allow_release);
+    void rebuildSegmentIndex() noexcept;
+    void rebuildGatherIndex() noexcept;
+    void returnBoutonCalcium(uint32_t s) noexcept;
+    bool transferSnapshot(const uint8_t* data, std::size_t size, bool apply);
     // Per-presynaptic-segment terms shared by every synapse of a bouton within one update
     // pass (V_b and the Cav2.1 steady states depend only on the presynaptic segment).
     struct BoutonPre { double V_b, m_inf, h_inf, B_plus, B_minus; };   // B(+-u), u = 2 F V_b / RT
@@ -210,6 +285,11 @@ private:
     AlignedBuffer<double> sg_B_;       // per-edge Bernoulli terms: [Bp1 | Bm1 | Bp2 | Bm2] x n
     AlignedBuffer<double> ghk_cache_;  // per-segment Bernoulli cache (kGhkCacheStride per segment)
     GateTableCache gate_tables_;     // per-engine Rush-Larsen lookup tables (dt keyed)
+    PlasticitySoA plastic_;
+    AlignedBuffer<double> I_const_;          // pA per segment (constant injected currents)
+    std::array<double, kIonCount> reservoir_{};   // ECS reservoir concentrations (mM), Stage 2
+    AlignedBuffer<uint32_t> seg_cursor_;     // scratch for the per-segment modifier view
+    AlignedBuffer<uint32_t> gather_cursor_;  // scratch for the reverse gather CSR
     std::vector<CurrentStimulus> stimuli_;
     std::vector<uint8_t> stim_active_;
     std::vector<uint32_t> gap_synapses_;

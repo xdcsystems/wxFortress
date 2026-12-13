@@ -1,11 +1,25 @@
-// BioCore - BionCodec.cpp: strict little-endian .bion v14 decoder / encoder.
+// BioCore - BionCodec.cpp: strict little-endian .bion v14 / v15 decoder / encoder and the
+// atomic file layer.
 //
-// Layout: header(100) | Neuron[] | Segment[] | IntraConnection[] | Synapse[] | Nucleus[].
+// Layout: header(100) | Neuron[] | Segment[] | IntraConnection[] | Synapse[] | Nucleus[]
+//         [ v15: 'BV15' | meta size | BionV15Meta | u64 payload size | payload | crc32c ].
 // Element strides come from the header file_sz_* fields (v10+). Nuclei are validated for size
 // only and skipped. All size / offset arithmetic is done in uint64_t and checked against the
 // real buffer size and kMaxFileBytes before any narrowing to size_t.
+#include <array>
 #include <cmath>
+#include <cstdio>
+#include <string>
 #include <utility>
+#include <vector>
+#ifdef _WIN32
+#include <io.h>
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "BioCore/BionCodec.hpp"
 
@@ -23,6 +37,17 @@ constexpr uint64_t kMinIntraBytes = IntraOff::is_intracellular + 1u;
 constexpr uint64_t kMinSynapseBytes = SynapseOff::spine_calcineurin + 4u;
 
 constexpr std::size_t kModifierArrayStride = static_cast<std::size_t>(kModifierSize);
+
+constexpr std::array<uint32_t, 256> makeCrc32cTable() noexcept {
+    std::array<uint32_t, 256> t{};
+    for (uint32_t i = 0; i < 256u; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) c = (c & 1u) != 0u ? (c >> 1) ^ 0x82F63B78u : (c >> 1);
+        t[i] = c;
+    }
+    return t;
+}
+constexpr std::array<uint32_t, 256> kCrc32cTable = makeCrc32cTable();
 
 inline bool fin(float v) noexcept { return std::isfinite(v); }
 inline bool fin(double v) noexcept { return std::isfinite(v); }
@@ -259,6 +284,41 @@ Status validateSynapse(const SynapseRecord& s, uint64_t num_segments) noexcept {
     return validateModifierList(s.post_receptors, kMaxPostReceptors);
 }
 
+// v15 metadata: fixed little-endian layout of kV15MetaSize bytes.
+void writeV15Meta(uint8_t* p, const BionV15Meta& m) noexcept {
+    writeU64LE(p + 0, m.struct_schema_hash);
+    writeU32LE(p + 8, m.active_synapses);
+    writeU32LE(p + 12, m.max_synapses);
+    writeF64LE(p + 16, m.sim_time_ms);
+    writeU64LE(p + 24, m.fast_step_counter);
+    writeU64LE(p + 32, m.medium_steps);
+    writeU64LE(p + 40, m.slow_steps);
+    for (std::size_t i = 0; i < 4; ++i) writeU64LE(p + 48 + 8 * i, m.rng[i]);
+    writeU32LE(p + 80, m.flags);
+    writeU32LE(p + 84, 0u);
+}
+
+void readV15Meta(const uint8_t* p, BionV15Meta& m) noexcept {
+    m.struct_schema_hash = readU64LE(p + 0);
+    m.active_synapses = readU32LE(p + 8);
+    m.max_synapses = readU32LE(p + 12);
+    m.sim_time_ms = readF64LE(p + 16);
+    m.fast_step_counter = readU64LE(p + 24);
+    m.medium_steps = readU64LE(p + 32);
+    m.slow_steps = readU64LE(p + 40);
+    for (std::size_t i = 0; i < 4; ++i) m.rng[i] = readU64LE(p + 48 + 8 * i);
+    m.flags = readU32LE(p + 80);
+}
+
+Status validateV15(const BionDocument& doc) noexcept {
+    const BionV15Meta& m = doc.v15;
+    if (m.struct_schema_hash != kV15SchemaHash) return Status::BadSchema;
+    if (!fin(m.sim_time_ms) || m.sim_time_ms < 0.0) return Status::NonFinite;
+    if (m.active_synapses > m.max_synapses || (m.flags & ~kV15FlagForceSmoothing) != 0u) return Status::BadExtension;
+    if (doc.v15_payload.empty()) return Status::BadExtension;
+    return Status::Ok;
+}
+
 } // namespace
 
 Status decode(const uint8_t* data, std::size_t size, BionDocument& out) {
@@ -270,7 +330,7 @@ Status decode(const uint8_t* data, std::size_t size, BionDocument& out) {
     using namespace HeaderOff;
     if (readU32LE(data + magic) != kMagic) return Status::BadMagic;
     const uint32_t version_in = readU32LE(data + version);
-    if (version_in < kVersionMin || version_in > kVersion) return Status::BadVersion;
+    if (version_in < kVersionMin || version_in > kVersionV15) return Status::BadVersion;
 
     const uint64_t n_neurons = readU32LE(data + num_neurons);
     const uint64_t n_segments = readU32LE(data + num_segments);
@@ -303,6 +363,26 @@ Status decode(const uint8_t* data, std::size_t size, BionDocument& out) {
     const uint64_t required = off_nucleus + n_nuclei * sz_nucleus;
     if (required > kMaxFileBytes) return Status::TooLarge;
     if (required > total_size) return Status::Truncated;
+
+    // v15: the extension block must follow the v14 payload exactly and fill the rest of the file.
+    // A version-15 header with no block at all is not a v15 image (BadVersion); a block shorter
+    // than its fixed overhead is a truncated image.
+    BionV15Meta meta{};
+    uint64_t payload_off = 0, payload_size = 0;
+    if (version_in == kVersionV15) {
+        const uint64_t rest = total_size - required;
+        if (rest == 0) return Status::BadVersion;
+        if (rest < kV15FixedOverhead) return Status::Truncated;
+        const uint8_t* x = data + static_cast<std::size_t>(required);
+        if (readU32LE(x) != kV15ExtMagic || readU32LE(x + 4) != kV15MetaSize) return Status::BadExtension;
+        payload_size = readU64LE(x + 8 + kV15MetaSize);
+        if (payload_size == 0 || payload_size > rest - kV15FixedOverhead) return Status::Truncated;
+        if (payload_size != rest - kV15FixedOverhead) return Status::BadExtension;
+        const uint32_t stored = readU32LE(data + static_cast<std::size_t>(total_size - 4u));
+        if (crc32c(data, static_cast<std::size_t>(total_size - 4u)) != stored) return Status::BadChecksum;
+        readV15Meta(x + 8, meta);
+        payload_off = required + 8u + kV15MetaSize + 8u;
+    }
 
     BionDocument doc;
     doc.version = version_in;
@@ -361,6 +441,14 @@ Status decode(const uint8_t* data, std::size_t size, BionDocument& out) {
         doc.synapses.push_back(std::move(s));
     }
 
+    if (version_in == kVersionV15) {
+        doc.v15 = meta;
+        const uint8_t* pb = data + static_cast<std::size_t>(payload_off);
+        doc.v15_payload.assign(pb, pb + static_cast<std::size_t>(payload_size));
+        const Status vs = validateV15(doc);
+        if (vs != Status::Ok) return vs;
+    }
+
     out = std::move(doc);
     return Status::Ok;
 }
@@ -375,10 +463,16 @@ Status validate(const BionDocument& doc) {
         return Status::TooLarge;
     }
     // Per-term bound 2^32 * 2^12 keeps the sum far from overflow.
+    const bool v15 = doc.version == kVersionV15;
+    const uint64_t ext = v15 ? kV15FixedOverhead + static_cast<uint64_t>(doc.v15_payload.size()) : 0u;
     const uint64_t total = kHeaderSize + n_neurons * kNeuronSize + n_segments * kSegmentSize +
-                           n_intra * kIntraConnectionSize + n_synapses * kSynapseSize;
+                           n_intra * kIntraConnectionSize + n_synapses * kSynapseSize + ext;
     if (total > kMaxFileBytes) return Status::TooLarge;
-    if (doc.version < kVersionMin || doc.version > kVersion) return Status::BadVersion;
+    if (doc.version < kVersionMin || doc.version > kVersionV15) return Status::BadVersion;
+    if (v15) {
+        const Status vs = validateV15(doc);
+        if (vs != Status::Ok) return vs;
+    }
     if (n_segments == 0) return Status::ZeroSegments;
     if (!fin(doc.voxel_size)) return Status::NonFinite;
     for (const NeuronRecord& n : doc.neurons) {
@@ -410,14 +504,16 @@ Status encode(const BionDocument& doc, std::vector<uint8_t>& out) {
     const uint64_t off_segment = kHeaderSize + n_neurons * kNeuronSize;
     const uint64_t off_intra = off_segment + n_segments * kSegmentSize;
     const uint64_t off_synapse = off_intra + n_intra * kIntraConnectionSize;
-    const uint64_t total = off_synapse + n_synapses * kSynapseSize;
+    const uint64_t body = off_synapse + n_synapses * kSynapseSize;
+    const bool v15 = doc.version == kVersionV15;
+    const uint64_t total = body + (v15 ? kV15FixedOverhead + static_cast<uint64_t>(doc.v15_payload.size()) : 0u);
 
     std::vector<uint8_t> buf(static_cast<std::size_t>(total), 0u);
     uint8_t* b = buf.data();
 
     using namespace HeaderOff;
     writeU32LE(b + magic, kMagic);
-    writeU32LE(b + version, kVersion);
+    writeU32LE(b + version, v15 ? kVersionV15 : kVersion);
     b[mode] = doc.mode;
     b[diffusion_type] = doc.diffusion_type;
     writeU32LE(b + num_neurons, static_cast<uint32_t>(n_neurons));
@@ -530,8 +626,25 @@ Status encode(const BionDocument& doc, std::vector<uint8_t>& out) {
         writeF32LE(p + spine_camkii, s.spine_camkii);
         writeF32LE(p + spine_calcineurin, s.spine_calcineurin);
     }
+    if (v15) {
+        uint8_t* x = b + static_cast<std::size_t>(body);
+        writeU32LE(x, kV15ExtMagic);
+        writeU32LE(x + 4, static_cast<uint32_t>(kV15MetaSize));
+        writeV15Meta(x + 8, doc.v15);
+        writeU64LE(x + 8 + kV15MetaSize, static_cast<uint64_t>(doc.v15_payload.size()));
+        uint8_t* pl = x + 8 + kV15MetaSize + 8;
+        for (std::size_t i = 0; i < doc.v15_payload.size(); ++i) pl[i] = doc.v15_payload[i];
+        const std::size_t crc_at = static_cast<std::size_t>(total - 4u);
+        writeU32LE(b + crc_at, crc32c(b, crc_at));
+    }
     out = std::move(buf);
     return Status::Ok;
+}
+
+uint32_t crc32c(const uint8_t* data, std::size_t size) noexcept {
+    uint32_t c = 0xFFFFFFFFu;
+    for (std::size_t i = 0; i < size; ++i) c = kCrc32cTable[(c ^ data[i]) & 0xFFu] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
 }
 
 const char* statusName(Status s) noexcept {
@@ -550,8 +663,153 @@ const char* statusName(Status s) noexcept {
         case Status::BadModifierCount: return "BadModifierCount";
         case Status::NonFinite: return "NonFinite";
         case Status::BadModifierType: return "BadModifierType";
+        case Status::BadChecksum: return "BadChecksum";
+        case Status::BadSchema: return "BadSchema";
+        case Status::BadExtension: return "BadExtension";
     }
     return "Unknown";
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr std::size_t kReadChunk = 64u * 1024u;
+
+#ifdef _WIN32
+std::wstring widen(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w(static_cast<std::size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), &w[0], n);
+    return w;
+}
+
+FILE* openFile(const std::string& path, bool write) {
+    const std::wstring w = widen(path);
+    if (w.empty()) return nullptr;
+    return _wfopen(w.c_str(), write ? L"wb" : L"rb");
+}
+
+// Flushes the C stream and commits the OS buffers to the disk.
+bool syncFile(FILE* fp) { return std::fflush(fp) == 0 && _commit(_fileno(fp)) == 0; }
+#else
+FILE* openFile(const std::string& path, bool write) { return std::fopen(path.c_str(), write ? "wb" : "rb"); }
+
+bool syncFile(FILE* fp) { return std::fflush(fp) == 0 && fsync(fileno(fp)) == 0; }
+
+// fsync() of the directory holding `path`, so the rename itself is durable.
+void syncParentDirectory(const std::string& path) {
+    const std::size_t slash = path.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? std::string(".") : (slash == 0 ? std::string("/") : path.substr(0, slash));
+    const int fd = open(dir.c_str(), O_RDONLY);
+    if (fd < 0) return;
+    (void)fsync(fd);
+    (void)close(fd);
+}
+#endif
+
+// Writes all bytes to a new file and makes them durable before the stream is closed.
+bool writeDurable(const std::string& path, const uint8_t* data, std::size_t size) {
+    FILE* fp = openFile(path, true);
+    if (fp == nullptr) return false;
+    bool ok = size == 0 || std::fwrite(data, 1, size, fp) == size;
+    ok = syncFile(fp) && ok;
+    ok = std::fclose(fp) == 0 && ok;
+    return ok;
+}
+
+} // namespace
+
+bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
+    out.clear();
+    FILE* fp = openFile(path, false);
+    if (fp == nullptr) return false;
+    bool ok = true;
+    std::array<uint8_t, kReadChunk> chunk{};
+    for (;;) {
+        const std::size_t got = std::fread(chunk.data(), 1, chunk.size(), fp);
+        if (got > 0) {
+            if (static_cast<uint64_t>(out.size()) + got > kMaxFileBytes) {
+                ok = false;
+                break;
+            }
+            out.insert(out.end(), chunk.data(), chunk.data() + got);
+        }
+        if (got < chunk.size() || std::feof(fp) != 0 || std::ferror(fp) != 0) {
+            ok = std::ferror(fp) == 0;
+            break;
+        }
+    }
+    (void)std::fclose(fp);
+    if (!ok) out.clear();
+    return ok;
+}
+
+bool fileExists(const std::string& path) {
+#ifdef _WIN32
+    const std::wstring w = widen(path);
+    if (w.empty()) return false;
+    const DWORD attr = GetFileAttributesW(w.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+    struct stat st {};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+#endif
+}
+
+bool replaceFile(const std::string& from, const std::string& to) {
+#ifdef _WIN32
+    const std::wstring wf = widen(from), wt = widen(to);
+    if (wf.empty() || wt.empty()) return false;
+    return MoveFileExW(wf.c_str(), wt.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    const bool renamed = std::rename(from.c_str(), to.c_str()) == 0;
+    if (renamed) syncParentDirectory(to);
+    return renamed;
+#endif
+}
+
+bool removeFile(const std::string& path) {
+#ifdef _WIN32
+    const std::wstring w = widen(path);
+    return !w.empty() && DeleteFileW(w.c_str()) != 0;
+#else
+    return std::remove(path.c_str()) == 0;
+#endif
+}
+
+bool writeFileAtomic(const std::string& path, const std::vector<uint8_t>& bytes) {
+    if (path.empty() || bytes.size() > kMaxFileBytes) return false;
+    const std::string tmp = path + ".tmp";
+    const std::string bak = path + ".bak";
+    const std::string bak_tmp = bak + ".tmp";
+    // 1. <path>.tmp, flushed and committed before it is closed (never rename an open file).
+    if (!writeDurable(tmp, bytes.data(), bytes.size())) {
+        (void)removeFile(tmp);
+        return false;
+    }
+    // 2. Backup of the previous file: a durable <path>.bak.tmp atomically replaces <path>.bak, so
+    //    an existing backup is never truncated in place. The main file is never absent; on any
+    //    failure both temporaries are removed and <path> / <path>.bak stay as they were.
+    if (fileExists(path)) {
+        std::vector<uint8_t> prev;
+        const bool backed_up =
+            readFileBytes(path, prev) && writeDurable(bak_tmp, prev.data(), prev.size()) && replaceFile(bak_tmp, bak);
+        if (!backed_up) {
+            (void)removeFile(bak_tmp);
+            (void)removeFile(tmp);
+            return false;
+        }
+    }
+    // 3. Atomic replace (MoveFileExW REPLACE_EXISTING | WRITE_THROUGH / rename + directory fsync).
+    if (!replaceFile(tmp, path)) {
+        (void)removeFile(tmp);
+        return false;
+    }
+    return true;
 }
 
 } // namespace Bion

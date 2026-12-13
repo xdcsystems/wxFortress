@@ -2,6 +2,10 @@
 // 64-byte aligned buffers and the Hot/Cold CSR structure-of-arrays engine layout.
 //
 // Numeric identifiers match the .bion v14 wire format so that files remain portable.
+//
+// Stage 2 additions keep the Stage 1 behaviour bit-identical by default: release_scale = 1.0
+// and syn_enabled = 1 on every synapse, and PlasticitySoA (slow-tier plasticity, homeostasis
+// and structural state, kept apart from the fast electrophysiology arrays) is disabled.
 #pragma once
 
 #include <algorithm>
@@ -424,7 +428,15 @@ struct SynapseHotCSR {
     AlignedBuffer<double>   cleft_nt;        // mM of nt[] in the cleft
     AlignedBuffer<double>   tau_clearance;   // ms
     AlignedBuffer<double>   g_gap;           // nS, electrical synapses
+    AlignedBuffer<double>   release_scale;   // Stage 2: presynaptic release-rate scale (eCB-LTD), 1.0 = Stage 1
+    AlignedBuffer<uint8_t>  syn_enabled;     // Stage 2: 0 = free slot of the preallocated pool, 1 = live
     AlignedBuffer<uint32_t> active;          // indices of active chemical synapses
+    // Reverse gather CSR (post segment -> enabled chemical synapses), rebuilt deterministically by
+    // the engine after every structural change: synapses of segment g are
+    // post_seg_syn_idx[post_seg_offset[g] .. post_seg_offset[g + 1]), in increasing synapse order.
+    AlignedBuffer<uint32_t> post_seg_offset; // segment count + 1
+    AlignedBuffer<uint32_t> post_seg_syn_idx;// synapse count (first gather_count entries used)
+    std::size_t gather_count = 0;
     std::size_t active_count = 0;
     uint32_t spine_avg_samples = 0;
 
@@ -455,9 +467,68 @@ struct SynapseHotCSR {
         cleft_nt.assign(n, 0.0);
         tau_clearance.assign(n, kCleftTauGlu_ms);
         g_gap.assign(n, 0.0);
+        release_scale.assign(n, 1.0);
+        syn_enabled.assign(n, 1u);
         active.assign(n, 0u);
+        post_seg_syn_idx.assign(n, 0u);
+        post_seg_offset.clear();
+        gather_count = 0;
         active_count = 0;
         spine_avg_samples = 0;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Stage 2 slow-tier plasticity, homeostasis and structural state (never touched by stepFast).
+// Synapse-indexed arrays have the synapse count, neuron-indexed arrays the neuron count.
+// ---------------------------------------------------------------------------
+enum SynFlag : uint8_t {
+    SYN_FLAG_PLASTIC          = 0x01,  // early/late plasticity and homeostasis apply
+    SYN_FLAG_STRUCTURAL_LOCK  = 0x02,  // skeleton tract: never pruned
+    SYN_FLAG_INHIBITORY       = 0x04,  // GABAergic (Dale's law class of the slot)
+    SYN_FLAG_ECB              = 0x08,  // retrograde eCB-LTD maps into release_scale
+    SYN_FLAG_DA_INVERT        = 0x10,  // D2-type postsynaptic cell: dopamine favours LTD
+    SYN_FLAG_ISTDP            = 0x20   // inhibitory spike-rate plasticity (PV/FSI -> excitatory)
+};
+
+struct PlasticitySoA {
+    bool enabled = false;
+    std::size_t syn_count = 0;
+    std::size_t neuron_count = 0;
+    // Synapse-indexed.
+    AlignedBuffer<double>   w_init;        // weight at creation (pruning reference)
+    AlignedBuffer<double>   w_late;        // consolidated (late-phase) weight
+    AlignedBuffer<double>   dw_early;      // early-phase weight change
+    AlignedBuffer<double>   ecb_ltd;       // slow retrograde eCB depression trace, 0..1
+    AlignedBuffer<double>   glu_integral;  // mM*ms of cleft glutamate since the last slow step
+    AlignedBuffer<uint8_t>  flags;         // SynFlag bits
+    AlignedBuffer<uint8_t>  weak_rounds;   // consecutive consolidation cycles below the prune level
+    // Neuron-indexed.
+    AlignedBuffer<uint32_t> soma;          // soma segment of each neuron
+    AlignedBuffer<uint32_t> spike_window;  // somatic spikes since the last slow step (written by the driver)
+    AlignedBuffer<double>   rate_ema_hz;   // firing-rate EMA (homeostasis)
+    AlignedBuffer<double>   rate_target_hz;
+    AlignedBuffer<double>   w_exc_cap;     // per-neuron cap on the excitatory w_late sum
+    AlignedBuffer<double>   exc_sum;       // scratch: excitatory w_late sum per neuron
+    AlignedBuffer<double>   coact;         // [pre * neuron_count + post] pairwise coactivity EMA, 0..1
+
+    void resize(std::size_t n_syn, std::size_t n_neuron) {
+        syn_count = n_syn;
+        neuron_count = n_neuron;
+        w_init.assign(n_syn, 0.0);
+        w_late.assign(n_syn, 0.0);
+        dw_early.assign(n_syn, 0.0);
+        ecb_ltd.assign(n_syn, 0.0);
+        glu_integral.assign(n_syn, 0.0);
+        flags.assign(n_syn, 0u);
+        weak_rounds.assign(n_syn, 0u);
+        soma.assign(n_neuron, kInvalidIndex);
+        spike_window.assign(n_neuron, 0u);
+        rate_ema_hz.assign(n_neuron, 0.0);
+        rate_target_hz.assign(n_neuron, 0.0);
+        w_exc_cap.assign(n_neuron, 0.0);
+        exc_sum.assign(n_neuron, 0.0);
+        coact.assign(n_neuron * n_neuron, 0.0);
     }
 };
 
@@ -481,7 +552,40 @@ public:
     }
 
     uint32_t slots() const noexcept { return slots_; }
+    uint32_t capacity() const noexcept { return capacity_; }
     std::size_t pending() const noexcept { return pending_; }
+
+    // Snapshot access: events of one slot in delivery order.
+    uint32_t countAt(uint32_t slot) const noexcept { return slot < slots_ ? count_[slot] : 0u; }
+    const Event& eventAt(uint32_t slot, uint32_t i) const noexcept {
+        return events_[static_cast<std::size_t>(slot) * capacity_ + i];
+    }
+    // Restore: drop every pending event, then append events slot by slot (in delivery order).
+    void clearPending() noexcept {
+        for (uint32_t& c : count_) c = 0u;
+        pending_ = 0;
+    }
+    bool appendRaw(uint32_t slot, const Event& ev) {
+        if (slot >= slots_) return false;
+        if (count_[slot] == capacity_) grow();
+        events_[static_cast<std::size_t>(slot) * capacity_ + count_[slot]] = ev;
+        ++count_[slot];
+        ++pending_;
+        return true;
+    }
+    // Neutralises every in-flight event of a synapse (it is then delivered nowhere). Returns the count.
+    uint32_t cancelSynapse(uint32_t synapse) noexcept {
+        uint32_t n = 0;
+        for (uint32_t s = 0; s < slots_; ++s) {
+            for (uint32_t i = 0; i < count_[s]; ++i) {
+                Event& ev = events_[static_cast<std::size_t>(s) * capacity_ + i];
+                if (ev.synapse != synapse) continue;
+                ev = Event{kInvalidIndex, 0.0};
+                ++n;
+            }
+        }
+        return n;
+    }
 
     // Schedule delivery at absolute tick (now + delay). delay must be < slots().
     bool schedule(uint64_t now_tick, uint32_t delay_ticks, uint32_t synapse, double amount) {
