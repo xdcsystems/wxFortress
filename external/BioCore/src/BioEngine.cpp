@@ -580,7 +580,7 @@ void BioEngine::mediumTier() {
     }
     if (syn_.count != 0) ++syn_.spine_avg_samples;
 
-    if (cfg_.ecs_reservoir_volume_um3 > 0.0) {
+    if (cfg_.ecs_reservoir_volume_um3 > 0.0 && cfg_.ecs_reservoir_tau_ms > 0.0) {
         // Conservative shell <-> reservoir exchange: the amount one side gains the other loses.
         const double f = -bioExpm1(-dt_med / cfg_.ecs_reservoir_tau_ms);
         const double inv_res = 1.0 / cfg_.ecs_reservoir_volume_um3;
@@ -921,10 +921,11 @@ bool BioEngine::transferSnapshot(const uint8_t* data, std::size_t size, bool app
         setRngState(rng);
     }
 
-    // Segments.
-    if (!r.f64s(hot_.V_m.data(), n) || !r.f64s(hot_.intra_ions.data(), n * kIonCount) ||
-        !r.f64s(hot_.extra_ions.data(), n * kIonCount) || !r.f64s(I_const_.data(), n) ||
-        !r.f64s(reservoir_.data(), kIonCount) || !r.f64s(hot_.I_buffer.data(), n)) {
+    // Segments. Domain bounds: concentrations (intra, extra, reservoir) are finite and >= 0.
+    constexpr double kFiniteMax = std::numeric_limits<double>::max();
+    if (!r.f64s(hot_.V_m.data(), n) || !r.f64sIn(hot_.intra_ions.data(), n * kIonCount, 0.0, kFiniteMax) ||
+        !r.f64sIn(hot_.extra_ions.data(), n * kIonCount, 0.0, kFiniteMax) || !r.f64s(I_const_.data(), n) ||
+        !r.f64sIn(reservoir_.data(), kIonCount, 0.0, kFiniteMax) || !r.f64s(hot_.I_buffer.data(), n)) {
         return false;
     }
     for (SegmentCold& c : cold_) {
@@ -950,10 +951,13 @@ bool BioEngine::transferSnapshot(const uint8_t* data, std::size_t size, bool app
         &syn_.spine_camkii, &syn_.spine_calcineurin, &syn_.elig_ltp, &syn_.elig_ltd, &syn_.syn_tag, &syn_.rho,
         &syn_.cleft_nt, &syn_.tau_clearance, &syn_.g_gap, &syn_.release_scale};
     for (AlignedBuffer<double>* a : syn_f64) {
-        // Delays stay inside [0, max_synaptic_delay_ms], so the wheel has ceil(max / dt) + 1 slots.
-        const bool ok = a == &syn_.delay_ms ? r.f64sIn(a->data(), ns, 0.0, cfg_.max_synaptic_delay_ms)
-                                            : r.f64s(a->data(), ns);
-        if (!ok) return false;
+        // Delays stay inside [0, max_synaptic_delay_ms], so the wheel has ceil(max / dt) + 1 slots;
+        // weights are >= 0 and cleft clearance time constants > 0.
+        double lo = -kFiniteMax, hi = kFiniteMax;   // finite
+        if (a == &syn_.delay_ms) hi = cfg_.max_synaptic_delay_ms;
+        if (a == &syn_.delay_ms || a == &syn_.weight) lo = 0.0;
+        if (a == &syn_.tau_clearance) lo = std::numeric_limits<double>::min();
+        if (!r.f64sIn(a->data(), ns, lo, hi)) return false;
     }
     if (!r.u8s(syn_.syn_enabled.data(), ns, 1u) || !r.u8s(syn_was_active_.data(), ns, 1u)) return false;
     uint32_t samples = 0;

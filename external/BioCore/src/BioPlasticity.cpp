@@ -1,6 +1,6 @@
-// BioCore - BioPlasticity.cpp: Stage 2 synapse hooks (medium: perisynaptic glutamate integral;
-// slow: CaMKII / calcineurin eligibility, DA x DARPP-32 gated early plasticity, tagging,
-// retrograde eCB-LTD, homeostatic scaling, iSTDP, coactivity). See BioPlasticity.hpp.
+// BioCore - BioPlasticity.cpp: Stage 2 synapse hooks (medium: spine CaMKII / calcineurin and the
+// perisynaptic glutamate integral; slow: eligibility, DA x DARPP-32 gated early plasticity,
+// tagging, retrograde eCB-LTD, homeostatic scaling, iSTDP, coactivity). See BioPlasticity.hpp.
 //
 // Ion conservation: nothing here writes an ion pool; the only engine state written is the
 // synapse weight, release_scale, the plasticity arrays and SegmentCold::neurotransmitter.
@@ -29,14 +29,22 @@ const double* findModifierState(const KernelContext& c, uint32_t seg, uint8_t ty
 
 inline double hillUm(double ca_uM, double kd, double n) noexcept { return hill((std::max)(0.0, ca_uM), kd, n); }
 
-// 0.5 ms: cleft glutamate integral of live glutamatergic synapses (mM * ms).
+// 0.5 ms, live chemical synapses: spine CaMKII / calcineurin from the instantaneous spine Ca2+
+// (Rush-Larsen). Integrating the steep Hill-4 / Hill-3 activations at the medium tier keeps the
+// brief NMDA Ca2+ transients; a slow-window (25 ms) mean would understate them (Jensen).
+// Glutamatergic synapses also add their cleft glutamate integral (mM * ms).
 void synapseMediumKernel(KernelContext& c) {
     PlasticitySoA& P = *c.plastic;
     if (!P.enabled) return;
-    const SynapseHotCSR& S = *c.syn;
+    SynapseHotCSR& S = *c.syn;
+    const double f_camkii = rushLarsenFactor(c.dt_ms, kCamkiiTau_ms);
+    const double f_can = rushLarsenFactor(c.dt_ms, kCanTau_ms);
     for (std::size_t i = 0; i < S.count; ++i) {
-        if (S.syn_enabled[i] == 0u || S.type[i] != SYNAPSE_TYPE_CHEMICAL || S.nt[i] != NT_GLUTAMATE) continue;
-        P.glu_integral[i] += S.cleft_nt[i] * c.dt_ms;
+        if (S.syn_enabled[i] == 0u || S.type[i] != SYNAPSE_TYPE_CHEMICAL) continue;
+        const double ca_uM = S.spine_Ca[i] * kMmToUm;
+        S.spine_camkii[i] = rushLarsenApply(S.spine_camkii[i], hillUm(ca_uM, kCamkiiKd_uM, kCamkiiHill), f_camkii);
+        S.spine_calcineurin[i] = rushLarsenApply(S.spine_calcineurin[i], hillUm(ca_uM, kCanKd_uM, kCanHill), f_can);
+        if (S.nt[i] == NT_GLUTAMATE) P.glu_integral[i] += S.cleft_nt[i] * c.dt_ms;
     }
 }
 
@@ -85,24 +93,17 @@ void synapseSlowKernel(KernelContext& c) {
     updateRatesAndCoactivity(P, dt);
     updateSpillover(c, dt);
 
-    const double f_camkii = rushLarsenFactor(dt, kCamkiiTau_ms);
-    const double f_can = rushLarsenFactor(dt, kCanTau_ms);
     const double f_elig = rushLarsenFactor(dt, kEligTau_ms);
     const double f_ecb = rushLarsenFactor(dt, kTauEcbLtd_ms);
     const double f_irelax = rushLarsenFactor(dt, kIstdpRelaxTau_ms);
     const double tag_decay = bioExp(-dt / kTauTag_ms);
     const double can_rest = hillUm(kSpineCaRest_mM * kMmToUm, kCanKd_uM, kCanHill);
-    const double inv_samples = S.spine_avg_samples != 0u ? 1.0 / static_cast<double>(S.spine_avg_samples) : 0.0;
 
     for (std::size_t n = 0; n < P.neuron_count; ++n) P.exc_sum[n] = 0.0;
 
     for (std::size_t i = 0; i < S.count; ++i) {
         if (S.syn_enabled[i] == 0u || S.type[i] != SYNAPSE_TYPE_CHEMICAL) continue;
-        // 1. Spine Ca2+ (window average) -> CaMKII / calcineurin -> eligibility.
-        const double ca_mM = inv_samples > 0.0 ? S.spine_Ca_avg_accum[i] * inv_samples : S.spine_Ca[i];
-        const double ca_uM = ca_mM * kMmToUm;
-        S.spine_camkii[i] = rushLarsenApply(S.spine_camkii[i], hillUm(ca_uM, kCamkiiKd_uM, kCamkiiHill), f_camkii);
-        S.spine_calcineurin[i] = rushLarsenApply(S.spine_calcineurin[i], hillUm(ca_uM, kCanKd_uM, kCanHill), f_can);
+        // 1. CaMKII / calcineurin (integrated at the medium tier) -> eligibility.
         const double ltp_drive = S.spine_camkii[i];
         const double ltd_drive = (std::max)(0.0, S.spine_calcineurin[i] - can_rest) * (1.0 - S.spine_camkii[i]);
         S.elig_ltp[i] = rushLarsenApply(S.elig_ltp[i], ltp_drive, f_elig);
@@ -114,12 +115,13 @@ void synapseSlowKernel(KernelContext& c) {
         const bool inhibitory = (fl & SYN_FLAG_INHIBITORY) != 0u;
         const bool plastic = (fl & SYN_FLAG_PLASTIC) != 0u && valid_post;
 
-        // 2. Three-factor early plasticity (excitatory): DA x DARPP-32 gating.
+        // 2. Three-factor early plasticity (excitatory): phasic-DA gate, DA x DARPP-32 balance.
         if (plastic && !inhibitory) {
             const uint32_t soma = P.soma[post_n];
-            double sig = 0.0, gate = 0.5;
+            double sig = 0.0, gate = 0.5, phasic = 0.0;
             if (soma != kInvalidIndex) {
                 const double da = (std::max)(0.0, cold[soma].neurotransmitter[NT_DOPAMINE]);
+                phasic = clampValue((da - kDaPhasicThresh_mM) / kDaPhasicSpan_mM, 0.0, 1.0);
                 sig = da / (da + kDaKd_mM);
                 const double* darpp = findModifierState(c, soma, MOD_PP1_INHIBITOR_DARPP32);
                 if (darpp != nullptr) {
@@ -128,19 +130,22 @@ void synapseSlowKernel(KernelContext& c) {
                 }
             }
             if ((fl & SYN_FLAG_DA_INVERT) != 0u) sig = 1.0 - sig;
-            const double g_ltp = (0.5 + sig) * (0.5 + gate);
-            const double g_ltd = (1.5 - sig) * (1.5 - gate);
-            // Multiplicative soft bounds: LTP scales with the headroom to kWMax, LTD with the weight
-            // (relative to the synapse's initial weight), so every synapse has a stable fixed point.
-            const double w_late = P.w_late[i];
-            const double w_eff = clampValue(w_late + P.dw_early[i], kWMin, kWMax);
-            const double w_ref = (std::max)(P.w_init[i], kSoftBoundFloor);
-            const double ltp_room = (kWMax - w_eff) / kWMax;
-            const double ltd_load = w_eff / w_ref;
-            double dw = dt * (kEtaLtp_per_ms * g_ltp * S.elig_ltp[i] * ltp_room -
-                              kEtaLtd_per_ms * g_ltd * S.elig_ltd[i] * ltd_load);
-            dw = clampValue(P.dw_early[i] + dw, kWMin - w_late, kWMax - w_late);
-            P.dw_early[i] = dw;
+            // Without phasic dopamine dw_early is left exactly as it is.
+            if (phasic > 0.0) {
+                const double g_ltp = (0.5 + sig) * (0.5 + gate);
+                const double g_ltd = (1.5 - sig) * (1.5 - gate);
+                // Multiplicative soft bounds: LTP scales with the headroom to kWMax, LTD with the weight
+                // (relative to the synapse's initial weight), so every synapse has a stable fixed point.
+                const double w_late = P.w_late[i];
+                const double w_eff = clampValue(w_late + P.dw_early[i], kWMin, kWMax);
+                const double w_ref = (std::max)(P.w_init[i], kSoftBoundFloor);
+                const double ltp_room = (kWMax - w_eff) / kWMax;
+                const double ltd_load = w_eff / w_ref;
+                double dw = phasic * dt *
+                            (kEtaLtp_per_ms * g_ltp * S.elig_ltp[i] * ltp_room - kEtaLtd_per_ms * g_ltd * S.elig_ltd[i] * ltd_load);
+                dw = clampValue(P.dw_early[i] + dw, kWMin - w_late, kWMax - w_late);
+                P.dw_early[i] = dw;
+            }
         }
         // 3. Tag.
         if (std::abs(P.dw_early[i]) > kThetaTag) {

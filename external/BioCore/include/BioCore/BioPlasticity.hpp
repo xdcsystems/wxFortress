@@ -1,11 +1,13 @@
 // BioCore - BioPlasticity.hpp: Stage 2 synaptic plasticity kernels on top of the Stage 1 cascades.
 //
 // The rules read the existing Stage 1 state instead of duplicating it:
-//   * spine Ca2+ (NMDA Ca2+ current only, Stage 1 defect #14) -> spine CaMKII / calcineurin ->
-//     LTP / LTD eligibility (SynapseHotCSR::spine_camkii, spine_calcineurin, elig_ltp, elig_ltd);
-//   * third factor: volume dopamine at the postsynaptic soma and DARPP-32 p-Thr34 vs p-Thr75
-//     (MOD_PP1_INHIBITOR_DARPP32, kDarpp32Slow) gate the early-phase change dw_early, with
-//     multiplicative soft bounds (LTP ~ headroom to kWMax, LTD ~ w / w_init);
+//   * spine Ca2+ (NMDA Ca2+ current only, Stage 1 defect #14) -> spine CaMKII / calcineurin
+//     (integrated at the medium tier from the instantaneous spine Ca2+) -> LTP / LTD eligibility
+//     (SynapseHotCSR::spine_camkii, spine_calcineurin, elig_ltp, elig_ltd);
+//   * third factor: dw_early changes only during phasic dopamine at the postsynaptic soma (DA above
+//     kDaPhasicThresh_mM, one-sided); its LTP / LTD balance is set by the DA signal and DARPP-32
+//     p-Thr34 vs p-Thr75 (MOD_PP1_INHIBITOR_DARPP32, kDarpp32Slow), with multiplicative soft bounds
+//     (LTP ~ headroom to kWMax, LTD ~ w / w_init);
 //   * synaptic tag (SynapseHotCSR::syn_tag) set by |dw_early| > kThetaTag, decays with kTauTag_ms;
 //   * retrograde eCB-LTD: perisynaptic glutamate spill-over drives MOD_NT_RECEPTOR_MGLUR5 ->
 //     MOD_PLC_IP3_DAG -> MOD_ECB_SYNTHESIS -> MOD_NT_RECEPTOR_CB1 on the postsynaptic segment; the CB1
@@ -32,11 +34,11 @@ inline constexpr double kWMax = 4.0;
 inline constexpr double kThetaTag = 0.04;            // |dw_early| that sets the tag
 inline constexpr double kTauTag_ms = 300000.0;
 inline constexpr double kTauEarlyDecay_ms = 180000.0; // untagged dw_early decay in consolidation
-inline constexpr double kThetaCreb = 0.14;           // pCREB needed for capture / sprouting
+inline constexpr double kThetaCreb = 0.078;          // pCREB needed for capture / sprouting
 inline constexpr double kAlphaCapture = 0.6;          // fraction of dw_early moved into w_late
 
 // Spine Ca2+ -> CaMKII / calcineurin (uM) and eligibility.
-inline constexpr double kCamkiiKd_uM = 6.0;
+inline constexpr double kCamkiiKd_uM = 3.5;
 inline constexpr double kCamkiiHill = 4.0;
 inline constexpr double kCamkiiTau_ms = 100.0;
 inline constexpr double kCanKd_uM = 1.5;
@@ -44,9 +46,13 @@ inline constexpr double kCanHill = 3.0;
 inline constexpr double kCanTau_ms = 200.0;
 inline constexpr double kEligTau_ms = 1000.0;
 inline constexpr double kEtaLtp_per_ms = 2.0e-4;
-inline constexpr double kEtaLtd_per_ms = 5.0e-5;
+inline constexpr double kEtaLtd_per_ms = 4.0e-4;
 inline constexpr double kSoftBoundFloor = 0.1;       // weight scale of the LTD soft bound (sprouted / small w_init)
-inline constexpr double kDaKd_mM = 1.0e-4;            // dopamine signal d = DA / (DA + Kd)
+inline constexpr double kDaKd_mM = 2.0e-4;            // dopamine signal d = DA / (DA + Kd)
+// Phasic dopamine gate of the early phase: g = clamp((DA - thresh) / span, 0, 1), one-sided, so the
+// tonic level, its resting fluctuations and the DA-free cells (DA = 0) never change dw_early.
+inline constexpr double kDaPhasicThresh_mM = 5.0e-4;
+inline constexpr double kDaPhasicSpan_mM = 5.0e-4;
 
 // Retrograde eCB-LTD.
 inline constexpr double kTauEcbLtd_ms = 4000.0;       // in [2000, 8000] ms

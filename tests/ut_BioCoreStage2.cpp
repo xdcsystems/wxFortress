@@ -218,7 +218,7 @@ void primeSprout(BioCuratorBrain& b, uint32_t pre, uint32_t post) {
 std::string tempPath(const char* name) { return ::testing::TempDir() + "biocore_stage2_" + name + ".bion"; }
 
 void removeArtifacts(const std::string& path) {
-    for (const char* sfx : {"", ".bak", ".corrupt", ".tmp"}) (void)Bion::removeFile(path + sfx);
+    for (const char* sfx : {"", ".bak", ".corrupt", ".tmp", ".bak.tmp"}) (void)Bion::removeFile(path + sfx);
 }
 
 bool writeRaw(const std::string& path, const std::vector<uint8_t>& bytes) {
@@ -399,6 +399,20 @@ TEST(Stage2, Plasticity_EarlyToLateConsolidation) {
     }
     std::printf("[stage2] after 8 s: %u synapses changed, %u tagged; consolidation captured %u (%u LTP, %u LTD)\n",
                 changed, tagged, cs.captured_synapses, potentiated, cs.captured_synapses - potentiated);
+    EXPECT_GT(potentiated, 0u) << "no LTP synapse was captured";
+    EXPECT_GT(cs.captured_synapses - potentiated, 0u) << "no LTD synapse was captured";
+
+    // At rest (background drive only, no game input or reward) there is no phasic dopamine: no early
+    // change, no tag, and the consolidation neither captures nor sprouts.
+    BioCuratorBrain rest;
+    for (int t = 0; t < 40; ++t) rest.stepSync(kCuratorTick_ms, CuratorInput{});
+    const SynapseHotCSR& RS = rest.engine().synapses();
+    uint32_t rest_tagged = 0;
+    for (uint32_t s = 0; s < kCuratorMaxSynapses; ++s) rest_tagged += RS.syn_tag[s] >= 0.5 ? 1u : 0u;
+    EXPECT_EQ(rest_tagged, 0u);
+    const ConsolidationStats rs = rest.consolidateStep(dur);
+    EXPECT_EQ(rs.captured_synapses, 0u) << "false consolidation at rest";
+    EXPECT_EQ(rs.sprouted_synapses, 0u) << "false sprouting at rest";
 }
 
 // =============================================================================================
@@ -715,6 +729,13 @@ TEST(Stage2, BionV15_RoundTrip_V14Migration_AndCorruptionRecovery) {
         const CuratorStepResult r = m.stepSync(kCuratorTick_ms, playInput(0));
         EXPECT_LE(r.max_conservation_err, 1e-9);
         EXPECT_FALSE(m.engine().hasNonFinite());
+        // A version-15 header with no extension block is BadVersion; a block cut inside its fixed
+        // overhead is Truncated.
+        Bion::BionDocument cut;
+        std::vector<uint8_t> t(img.begin(), img.begin() + static_cast<std::ptrdiff_t>(v14.size() + 5u));
+        EXPECT_EQ(Bion::decode(t.data(), t.size(), cut), Bion::Status::Truncated);
+        t.resize(v14.size());
+        EXPECT_EQ(Bion::decode(t.data(), t.size(), cut), Bion::Status::BadVersion);
     }
 
     // Malformed images are rejected without touching the loaded state.
@@ -737,6 +758,18 @@ TEST(Stage2, BionV15_RoundTrip_V14Migration_AndCorruptionRecovery) {
         ASSERT_EQ(Bion::encode(doc, nan_img), Bion::Status::Ok);
         EXPECT_FALSE(b.decodeImage(nan_img.data(), nan_img.size(), st));
         EXPECT_EQ(imageOf(b), before);
+        // A negative ion concentration with a valid crc is outside the snapshot's domain bounds.
+        BioCuratorBrain ref(1);
+        ASSERT_TRUE(ref.decodeImage(img.data(), img.size(), st));
+        ASSERT_EQ(Bion::decode(img.data(), img.size(), doc), Bion::Status::Ok);
+        Bion::writeF64LE(pattern, ref.engine().intra(0, ION_NA));
+        it = std::search(doc.v15_payload.begin(), doc.v15_payload.end(), pattern, pattern + 8);
+        ASSERT_NE(it, doc.v15_payload.end());
+        Bion::writeF64LE(&*it, -1.0);
+        std::vector<uint8_t> neg_img;
+        ASSERT_EQ(Bion::encode(doc, neg_img), Bion::Status::Ok);
+        EXPECT_FALSE(b.decodeImage(neg_img.data(), neg_img.size(), st));
+        EXPECT_EQ(imageOf(b), before);
     }
 
     // Files: atomic save with .bak, quarantine of a corrupt file, fallback to the backup, reset.
@@ -752,6 +785,12 @@ TEST(Stage2, BionV15_RoundTrip_V14Migration_AndCorruptionRecovery) {
     const std::vector<uint8_t> second = imageOf(f);
     EXPECT_TRUE(Bion::fileExists(path + ".bak"));
     EXPECT_FALSE(Bion::fileExists(path + ".tmp"));
+    EXPECT_FALSE(Bion::fileExists(path + ".bak.tmp"));
+    {
+        std::vector<uint8_t> bak;
+        ASSERT_TRUE(Bion::readFileBytes(path + ".bak", bak));
+        EXPECT_EQ(bak, first);
+    }
     {
         BioCuratorBrain g(9);
         EXPECT_EQ(g.loadValidated(path, 9), LoadStatus::LoadedV15);
@@ -791,6 +830,15 @@ TEST(Stage2, BionV15_RoundTrip_V14Migration_AndCorruptionRecovery) {
         EXPECT_EQ(g.loadValidated(path, 0x99ull), LoadStatus::MigratedV14);
         EXPECT_EQ(g.seed(), 0x99ull);
         EXPECT_EQ(g.activeSynapses(), f.activeSynapses());
+        // The next save replaces the existing (truncated) backup with the previous main file.
+        ASSERT_TRUE(f.saveAtomic(path));
+        std::vector<uint8_t> bak, main_file;
+        ASSERT_TRUE(Bion::readFileBytes(path + ".bak", bak));
+        ASSERT_TRUE(Bion::readFileBytes(path, main_file));
+        EXPECT_EQ(bak, v14);
+        EXPECT_EQ(main_file, imageOf(f));
+        EXPECT_FALSE(Bion::fileExists(path + ".tmp"));
+        EXPECT_FALSE(Bion::fileExists(path + ".bak.tmp"));
     }
     removeArtifacts(path);
 }

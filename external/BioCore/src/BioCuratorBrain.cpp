@@ -59,13 +59,14 @@ constexpr double kBinMin_ms = 5.0;
 constexpr int kBins = 64;
 
 // Volume transmission.
-constexpr double kDaPerSpike_mM = 2.0e-5;
+constexpr double kDaPerSpike_mM = 8.0e-5;
 constexpr double kTauDa_ms = 300.0;
+constexpr double kVtaReward_hz = 32.0;   // reward burst on top of the VTA kick rate (overcomes D2-GIRK)
 constexpr double kHtPerSpike_mM = 2.0e-5;
 constexpr double kTauHt_ms = 500.0;
 constexpr double kTauNe_ms = 400.0;
 constexpr double kLcRateRef_hz = 15.0;
-constexpr double kDaRef_mM = 5.0e-5;     // normalized level 0.5 at the tonic reference
+constexpr double kDaRef_mM = 2.0e-4;     // normalized level 0.5 at the tonic reference
 constexpr double kHtRef_mM = 5.0e-5;
 constexpr double kEcbRef_mM = 2.5e-4;
 constexpr double kDominantMin = 0.6;
@@ -181,6 +182,12 @@ std::unique_ptr<CuratorState> buildPreset(uint64_t seed) {
         const BuiltCell& b = st.cells[n];
         for (const uint32_t seg : {b.soma, b.dendrite, b.ais, b.bouton}) {
             if (seg != kInvalidIndex) e.addModifier(seg, MOD_PUMP_NAK_A3, kNakA3Density);
+        }
+        // Tactical (M3) somata already receive volume dopamine: D1 -> cAMP / PKA lets it raise their
+        // pCREB (CREB activity scales with 1 + PKA), so rewarded M3 LTP can be captured.
+        if (kCuratorCells[n].module == CuratorModule::Tactical) {
+            e.addModifier(b.soma, MOD_NT_RECEPTOR_D1, 1.0);
+            e.addModifier(b.soma, MOD_CAMP_PKA, 1.0);
         }
         if (!ecb_post[n]) continue;
         const uint32_t seg = st.post_seg[n];
@@ -311,7 +318,7 @@ void applyInput(CuratorState& st, const CuratorInput& in) noexcept {
     hz[12] += 14.0 * br + 5.0 * dry;            // Defense column
     hz[13] += 6.0 * gap + 5.0 * stage;          // Stage escalators
     hz[14] += 6.0 * gap + 5.0 * stage;
-    const double vta = 8.0 * sk + (reward ? 16.0 : 0.0);
+    const double vta = 8.0 * sk + (reward ? kVtaReward_hz : 0.0);
     hz[16] = (std::max)(0.0, hz[16] + vta - (punish ? 3.5 : 0.0));   // reward burst / punishment pause
     hz[17] = (std::max)(0.0, hz[17] + vta - (punish ? 3.5 : 0.0));
     hz[18] += 4.0 * res + (cleared ? 8.0 : 0.0);

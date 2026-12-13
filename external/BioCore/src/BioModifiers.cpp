@@ -691,10 +691,11 @@ void kAmpaFn(KernelContext& c, uint32_t b, uint32_t e) {
 }
 
 inline void nmdaKernel(KernelContext& c, uint32_t b, uint32_t e, const RecSpec& sp, double mg_scale) {
+    const double decay_beta = bioExp(-sp.beta_per_ms * c.dt_ms);   // updateR() at L = 0
     forMods(c, b, e, [&](uint32_t i, uint32_t seg, double dens, double* st) {
         const double L = ligandMM(c, i, seg, sp.nt);
         if (L <= 0.0 && st[0] < 1e-12) { st[0] = 0.0; return; }
-        st[0] = updateR(st[0], L, sp, c.dt_ms);
+        st[0] = L == 0.0 ? st[0] * decay_beta : updateR(st[0], L, sp, c.dt_ms);
         // Defect #3: Mg2+ block from the live extracellular [Mg2+] (not a constant), and the
         // CDI coagonist state (init 1.0): both factors are applied before ANY partial current
         // (Na, K and Ca) is committed.

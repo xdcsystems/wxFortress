@@ -365,12 +365,14 @@ Status decode(const uint8_t* data, std::size_t size, BionDocument& out) {
     if (required > total_size) return Status::Truncated;
 
     // v15: the extension block must follow the v14 payload exactly and fill the rest of the file.
-    // A version-15 header without its block is not a valid v15 image (BadVersion).
+    // A version-15 header with no block at all is not a v15 image (BadVersion); a block shorter
+    // than its fixed overhead is a truncated image.
     BionV15Meta meta{};
     uint64_t payload_off = 0, payload_size = 0;
     if (version_in == kVersionV15) {
         const uint64_t rest = total_size - required;
-        if (rest < kV15FixedOverhead) return Status::BadVersion;
+        if (rest == 0) return Status::BadVersion;
+        if (rest < kV15FixedOverhead) return Status::Truncated;
         const uint8_t* x = data + static_cast<std::size_t>(required);
         if (readU32LE(x) != kV15ExtMagic || readU32LE(x + 4) != kV15MetaSize) return Status::BadExtension;
         payload_size = readU64LE(x + 8 + kV15MetaSize);
@@ -736,7 +738,7 @@ bool readFileBytes(const std::string& path, std::vector<uint8_t>& out) {
             }
             out.insert(out.end(), chunk.data(), chunk.data() + got);
         }
-        if (got < chunk.size()) {
+        if (got < chunk.size() || std::feof(fp) != 0 || std::ferror(fp) != 0) {
             ok = std::ferror(fp) == 0;
             break;
         }
@@ -783,37 +785,31 @@ bool writeFileAtomic(const std::string& path, const std::vector<uint8_t>& bytes)
     if (path.empty() || bytes.size() > kMaxFileBytes) return false;
     const std::string tmp = path + ".tmp";
     const std::string bak = path + ".bak";
+    const std::string bak_tmp = bak + ".tmp";
     // 1. <path>.tmp, flushed and committed before it is closed (never rename an open file).
     if (!writeDurable(tmp, bytes.data(), bytes.size())) {
         (void)removeFile(tmp);
         return false;
     }
-#ifdef _WIN32
-    const std::wstring wpath = widen(path), wtmp = widen(tmp), wbak = widen(bak);
-    if (wpath.empty() || wtmp.empty() || wbak.empty()) return false;
-    // 2. The previous file stays in place while it is copied to <path>.bak.
-    if (fileExists(path)) (void)CopyFileW(wpath.c_str(), wbak.c_str(), FALSE);
-    // 3. Atomic replace.
-    if (MoveFileExW(wtmp.c_str(), wpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
-        (void)removeFile(tmp);
-        return false;
-    }
-    return true;
-#else
-    // 2. Durable copy of the previous file as <path>.bak (the main file is never absent).
-    const bool had_previous = fileExists(path);
-    if (had_previous) {
+    // 2. Backup of the previous file: a durable <path>.bak.tmp atomically replaces <path>.bak, so
+    //    an existing backup is never truncated in place. The main file is never absent; on any
+    //    failure both temporaries are removed and <path> / <path>.bak stay as they were.
+    if (fileExists(path)) {
         std::vector<uint8_t> prev;
-        if (readFileBytes(path, prev)) (void)writeDurable(bak, prev.data(), prev.size());
+        const bool backed_up =
+            readFileBytes(path, prev) && writeDurable(bak_tmp, prev.data(), prev.size()) && replaceFile(bak_tmp, bak);
+        if (!backed_up) {
+            (void)removeFile(bak_tmp);
+            (void)removeFile(tmp);
+            return false;
+        }
     }
-    // 3. Atomic replace, then make the directory entry durable.
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+    // 3. Atomic replace (MoveFileExW REPLACE_EXISTING | WRITE_THROUGH / rename + directory fsync).
+    if (!replaceFile(tmp, path)) {
         (void)removeFile(tmp);
         return false;
     }
-    syncParentDirectory(path);
     return true;
-#endif
 }
 
 } // namespace Bion

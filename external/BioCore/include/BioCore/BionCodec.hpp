@@ -304,13 +304,15 @@ uint32_t crc32c(const uint8_t* data, std::size_t size) noexcept;
 // ---- Files (implemented in BionCodec.cpp with the platform calls) -------------------------------
 // Reads a whole file of at most kMaxFileBytes bytes.
 bool readFileBytes(const std::string& path, std::vector<uint8_t>& out);
-// Atomic replace with backup. Win32: write <path>.tmp, fflush, _commit, fclose, CopyFileW(<path>,
-// <path>.bak) when <path> exists, MoveFileExW(<path>.tmp, <path>, REPLACE_EXISTING | WRITE_THROUGH).
-// POSIX: write <path>.tmp, fflush, fsync, fclose, copy <path> to <path>.bak (fsync), rename(<path>.tmp,
-// <path>), fsync(directory). There is never a moment without a valid <path> once one exists.
+// Atomic replace with backup: write <path>.tmp (fflush, _commit / fsync, fclose); when <path> exists,
+// copy it to a durable <path>.bak.tmp and replaceFile() that over <path>.bak (an existing backup is
+// never truncated in place; a failed backup aborts the save and leaves <path> and <path>.bak as they
+// were); then replaceFile(<path>.tmp, <path>). Temporaries are removed on failure. There is never a
+// moment without a valid <path> once one exists.
 bool writeFileAtomic(const std::string& path, const std::vector<uint8_t>& bytes);
 bool fileExists(const std::string& path);
-// Renames `from` to `to`, replacing `to` (used to quarantine a corrupt file).
+// Renames `from` to `to`, replacing `to`. Win32: MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH);
+// POSIX: rename() and fsync() of the target directory.
 bool replaceFile(const std::string& from, const std::string& to);
 bool removeFile(const std::string& path);
 
