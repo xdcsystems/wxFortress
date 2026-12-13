@@ -537,8 +537,15 @@ bool migrateV14(CuratorState& st, const Bion::BionDocument& doc) {
     // Synapses: bindings, classes and receptor lists.
     for (uint32_t s = 0; s < kCuratorMaxSynapses; ++s) {
         const Bion::SynapseRecord& r = doc.synapses[s];
-        if (r.type != SYNAPSE_TYPE_CHEMICAL || r.post_receptors.size() != ((e.synapses().nt[s] == NT_GABA) ? 1u : 2u)) return false;
+        const bool inh = e.synapses().nt[s] == NT_GABA;
+        if (r.type != SYNAPSE_TYPE_CHEMICAL || r.post_receptors.size() != (inh ? 1u : 2u)) return false;
         if (!(r.delay >= 0.0f) || static_cast<double>(r.delay) > kMaxDelay_ms || !(r.weight >= 0.0f)) return false;
+        const int64_t ticks = static_cast<int64_t>(std::llround(static_cast<double>(r.delay) / e.dtFast()));
+        if (ticks < 0 || ticks >= static_cast<int64_t>(e.delayWheel().slots())) return false;
+        // Dale's law: a live synapse keeps the transmitter class of its presynaptic neuron.
+        if (r.refractory == kSlotFreeMarker) continue;
+        if (r.pre_segment >= kCuratorSegments || r.post_segment >= kCuratorSegments) return false;
+        if (isInhibitoryCell(e.cold()[r.pre_segment].neuron_id) != inh) return false;
     }
 
     // Apply segments.
@@ -575,10 +582,16 @@ bool migrateV14(CuratorState& st, const Bion::BionDocument& doc) {
         const Bion::SynapseRecord& r = doc.synapses[s];
         const bool live = r.refractory != kSlotFreeMarker;
         const bool inh = S.nt[s] == NT_GABA;
-        if (r.pre_segment != S.pre_seg[s] || r.post_segment != S.post_seg[s]) {
-            if (!e.rebindSynapse(s, r.pre_segment, r.post_segment, static_cast<double>(r.weight), static_cast<double>(r.delay))) {
-                return false;
-            }
+        const bool moved = r.pre_segment != S.pre_seg[s] || r.post_segment != S.post_seg[s];
+        if (moved && !e.rebindSynapse(s, r.pre_segment, r.post_segment, static_cast<double>(r.weight),
+                                      static_cast<double>(r.delay))) {
+            return false;
+        }
+        if (!moved) {
+            // Same endpoints: keep the v14 axonal delay (validated above; the fresh preset has no
+            // transmitter in flight, so the delay wheel needs no rescheduling).
+            S.delay_ms[s] = static_cast<double>(r.delay);
+            S.delay_ticks[s] = static_cast<int64_t>(std::llround(S.delay_ms[s] / e.dtFast()));
         }
         S.weight[s] = static_cast<double>(r.weight);
         S.RRP[s] = clampValue(static_cast<double>(r.RRP), 0.0, S.RRP_max[s]);
@@ -998,7 +1011,13 @@ LoadStatus BioCuratorBrain::loadValidated(const std::string& path, uint64_t fall
     };
     LoadStatus how = LoadStatus::ResetToDefault;
     if (tryLoad(path, how)) return how;
-    if (Bion::fileExists(path)) (void)Bion::replaceFile(path, path + ".corrupt");
+    // Quarantine the invalid primary as <path>.corrupt.
+    if (Bion::fileExists(path) && !Bion::replaceFile(path, path + ".corrupt")) {
+        // Quarantine failed: remove the invalid primary instead, so that a later writeFileAtomic()
+        // cannot rotate its bytes over a valid <path>.bak. If that fails too (e.g. a locked file),
+        // loading still falls back below: <path>.bak is only read here, never modified.
+        static_cast<void>(Bion::removeFile(path));
+    }
     if (tryLoad(path + ".bak", how)) return LoadStatus::RecoveredFromBackup;
     reset(fallback_seed);
     return LoadStatus::ResetToDefault;

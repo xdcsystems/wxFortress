@@ -1,0 +1,617 @@
+// ut_BioCoreCurator: headless tests of the Stage 3 Curator bridge (src/Shapes/BioCuratorBridge.*)
+// and of the bounded game modulators it drives (AiProtocols, StageDirector, robot paddle hints).
+// Concurrency is exercised only through the bridge's public API (its own worker).
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "AiProtocols.hpp"
+#include "BallPhysics.hpp"
+#include "BioCore/BioCuratorBrain.hpp"
+#include "BioCore/BionCodec.hpp"
+#include "BioCuratorBridge.hpp"
+#include "StageDirector.hpp"
+
+using namespace BioCurator;
+
+namespace {
+
+namespace Phys = Shapes::Physics;
+
+constexpr double kWaitTimeoutSec = 180.0;
+
+std::string tempBrainPath(const char* name) {
+    std::string dir = testing::TempDir();
+    if (!dir.empty() && dir.back() != '/' && dir.back() != '\\') dir.push_back('/');
+    return dir + "wxf_curator_" + name + ".bion";
+}
+
+void removeBrainFiles(const std::string& path) {
+    for (const char* sfx : {"", ".bak", ".corrupt", ".tmp", ".bak.tmp"}) {
+        static_cast<void>(BioCore::Bion::removeFile(path + sfx));
+    }
+}
+
+std::vector<uint8_t> fileBytes(const std::string& path) {
+    std::vector<uint8_t> bytes;
+    static_cast<void>(BioCore::Bion::readFileBytes(path, bytes));
+    return bytes;
+}
+
+bool waitFor(const std::function<bool()>& pred) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::duration<double>(kWaitTimeoutSec);
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() > deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return true;
+}
+
+InputSnapshot calmInput() {
+    InputSnapshot in{};
+    in.brickBreakRate = 2.0;
+    in.resonanceNorm = 0.3;
+    in.dryBouncePressure = 0.2;
+    in.skillShotImpulse = 0.5;
+    in.recordGapNorm = 0.4;
+    in.stageIndex = 1;
+    return in;
+}
+
+uint64_t savedTickCount(const std::string& path, BioCore::LoadStatus& status) {
+    BioCore::BioCuratorBrain probe(kDefaultSeed);
+    status = probe.loadValidated(path, kDefaultSeed);
+    return probe.tickCount();
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------------------------------------
+// Triple buffer: a burst of snapshots collapses to the newest one, flag bits are OR-accumulated.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, Bridge_DrainToLatest_NoBacklog) {
+    EXPECT_TRUE(BioCuratorBridge::isAvailable());
+
+    BioCuratorBridge bridge;
+    EXPECT_FALSE(bridge.pollAdvice().active);   // never started: inactive advice
+
+    for (uint32_t i = 0; i < 1000u; ++i) {
+        InputSnapshot in{};
+        in.brickBreakRate = static_cast<double>(i);
+        in.stageIndex = i;
+        const unsigned int reward = (i == 10u) ? 0x01u : 0u;
+        const unsigned int punish = (i == 500u) ? 0x02u : 0u;
+        const unsigned int cleared = (i == 900u) ? 0x04u : 0u;
+        in.flags = static_cast<uint8_t>(reward | punish | cleared);
+        bridge.publishInput(in);
+    }
+    bridge.raiseFlags(CURATOR_FLAG_LIFE_LOST);
+
+    InputSnapshot out{};
+    ASSERT_TRUE(bridge.drainInputForTest(out));
+    EXPECT_EQ(out.brickBreakRate, 999.0);
+    EXPECT_EQ(out.stageIndex, 999u);
+    static_assert(CURATOR_FLAG_REWARD == 0x01u && CURATOR_FLAG_PUNISH == 0x02u && CURATOR_FLAG_STAGE_CLEARED == 0x04u,
+                  "flag bit layout");
+    EXPECT_EQ(out.flags, CURATOR_FLAG_REWARD | CURATOR_FLAG_PUNISH | CURATOR_FLAG_STAGE_CLEARED | CURATOR_FLAG_LIFE_LOST);
+
+    // Nothing new: no backlog, the flags were consumed exactly once, the last snapshot is kept.
+    EXPECT_FALSE(bridge.drainInputForTest(out));
+    EXPECT_EQ(out.flags, 0u);
+    EXPECT_EQ(out.brickBreakRate, 999.0);
+
+    // Interleaved publish / drain always yields the newest snapshot.
+    InputSnapshot a{};
+    a.brickBreakRate = 1.0;
+    bridge.publishInput(a);
+    ASSERT_TRUE(bridge.drainInputForTest(out));
+    EXPECT_EQ(out.brickBreakRate, 1.0);
+    a.brickBreakRate = 2.0;
+    bridge.publishInput(a);
+    a.brickBreakRate = 3.0;
+    bridge.publishInput(a);
+    ASSERT_TRUE(bridge.drainInputForTest(out));
+    EXPECT_EQ(out.brickBreakRate, 3.0);
+
+    // Live worker: a long producer burst never blocks while the worker drains concurrently.
+    BioCuratorBridge live;
+    ASSERT_TRUE(live.start(BridgeConfig{}));
+    for (uint32_t i = 0; i < 20000u; ++i) {
+        InputSnapshot in = calmInput();
+        in.flags = ((i % 997u) == 0u) ? uint8_t{CURATOR_FLAG_REWARD} : uint8_t{0};
+        live.publishInput(in);
+        if ((i % 64u) == 0u) static_cast<void>(live.pollAdvice());
+    }
+    EXPECT_FALSE(live.drainInputForTest(out));   // the worker owns the drain while running
+    EXPECT_TRUE(waitFor([&] {
+        live.publishInput(calmInput());
+        return live.pollAdvice().tickCount >= 1u;
+    }));
+    live.stop();
+    EXPECT_FALSE(live.isRunning());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Watchdog: Nominal -> Scaled (100 -> 50 -> 25) -> hysteresis recovery -> Cooldown -> Disabled.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, Watchdog_AllFourStates_AndHysteresis) {
+    BioCuratorBridge b;
+    ASSERT_TRUE(b.openForTest(BridgeConfig{}));
+    const InputSnapshot in = calmInput();
+
+    CuratorAdvice a = b.stepForTest(in, 50.0);
+    EXPECT_TRUE(a.active);
+    EXPECT_EQ(a.tier, WatchdogTier::Nominal);
+    EXPECT_EQ(b.bioDurationMs(), 200.0);
+    EXPECT_EQ(a.tickCount, 1u);
+    EXPECT_GT(a.activeSynapses, 0u);
+
+    // Single tick > 250 ms: scale down one level per tick to the 25 ms floor.
+    const double expectedLevels[] = {100.0, 50.0, 25.0, 25.0};
+    for (const double level : expectedLevels) {
+        a = b.stepForTest(in, 300.0);
+        EXPECT_TRUE(a.active);
+        EXPECT_EQ(a.tier, WatchdogTier::Scaled);
+        EXPECT_EQ(b.bioDurationMs(), level);
+    }
+
+    // Recovery: the EMA must stay below 80 ms for 10 consecutive ticks per step up.
+    int ticks = 0;
+    while (b.bioDurationMs() == 25.0 && ticks < 40) {
+        a = b.stepForTest(in, 10.0);
+        ++ticks;
+    }
+    EXPECT_GE(ticks, static_cast<int>(kRecoverTicks));
+    EXPECT_EQ(b.bioDurationMs(), 50.0);
+    for (unsigned int i = 1; i < kRecoverTicks; ++i) {
+        b.stepForTest(in, 10.0);
+        EXPECT_EQ(b.bioDurationMs(), 50.0) << "stepped up after only " << i << " ticks";
+    }
+    b.stepForTest(in, 10.0);
+    EXPECT_EQ(b.bioDurationMs(), 100.0);
+    for (unsigned int i = 0; i < kRecoverTicks; ++i) a = b.stepForTest(in, 10.0);
+    EXPECT_EQ(b.bioDurationMs(), 200.0);
+    EXPECT_EQ(a.tier, WatchdogTier::Nominal);
+    EXPECT_TRUE(a.active);
+
+    // Back to the floor, then sustained overrun (> 500 ms x 3 at 25 ms) trips Cooldown.
+    auto driveToFloor = [&] {
+        int guard = 0;
+        while (b.bioDurationMs() != 25.0 && guard++ < 8) b.stepForTest(in, 300.0);
+        ASSERT_EQ(b.bioDurationMs(), 25.0);
+    };
+    auto overrun = [&] {
+        CuratorAdvice r{};
+        for (unsigned int i = 0; i < kOverrunTicks; ++i) r = b.stepForTest(in, 600.0);
+        return r;
+    };
+    driveToFloor();
+    a = b.stepForTest(in, 600.0);
+    a = b.stepForTest(in, 600.0);
+    EXPECT_TRUE(a.active) << "two overruns must not trip yet";
+    a = b.stepForTest(in, 600.0);
+    EXPECT_FALSE(a.active);
+    EXPECT_EQ(a.tier, WatchdogTier::Cooldown);
+    EXPECT_EQ(b.cooldownTrips(), 1u);
+
+    // Cooldown: no brain step until kCooldownMs have elapsed, then resume at the 25 ms floor.
+    const uint64_t frozen = a.tickCount;
+    for (int i = 0; i < 9; ++i) {
+        a = b.stepForTest(in, kCooldownMs / 10.0);
+        EXPECT_FALSE(a.active);
+        EXPECT_EQ(a.tickCount, frozen);
+    }
+    a = b.stepForTest(in, kCooldownMs / 10.0);
+    EXPECT_TRUE(a.active);
+    EXPECT_EQ(a.tier, WatchdogTier::Scaled);
+    EXPECT_EQ(b.bioDurationMs(), 25.0);
+    EXPECT_EQ(a.tickCount, frozen + 1u);
+
+    // Second trip, then the third latches Disabled for the session.
+    a = overrun();
+    EXPECT_EQ(a.tier, WatchdogTier::Cooldown);
+    EXPECT_EQ(b.cooldownTrips(), 2u);
+    a = b.stepForTest(in, kCooldownMs);
+    EXPECT_TRUE(a.active);
+    a = overrun();
+    EXPECT_FALSE(a.active);
+    EXPECT_EQ(a.tier, WatchdogTier::Disabled);
+    EXPECT_EQ(b.cooldownTrips(), kMaxCooldownTrips);
+    const uint64_t last = a.tickCount;
+    for (int i = 0; i < 5; ++i) {
+        a = b.stepForTest(in, kCooldownMs);
+        EXPECT_FALSE(a.active);
+        EXPECT_EQ(a.tier, WatchdogTier::Disabled);
+        EXPECT_EQ(a.tickCount, last);
+    }
+    EXPECT_EQ(b.watchdogTier(), WatchdogTier::Disabled);
+    b.stop();
+}
+
+// ------------------------------------------------------------------------------------------------
+// Faults: a non-finite input is rejected before the step; a conservation error after the step
+// latches numericalFault (no save), and resume requires a reset (reload of the last good file).
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, Watchdog_ConservationAndNaNFault) {
+    const InputSnapshot in = calmInput();
+
+    // Non-finite observation: rejected, Cooldown, brain untouched.
+    {
+        BioCuratorBridge b;
+        ASSERT_TRUE(b.openForTest(BridgeConfig{}));
+        CuratorAdvice a = b.stepForTest(in, 20.0);
+        ASSERT_TRUE(a.active);
+        const uint64_t ticks = a.tickCount;
+        InputSnapshot bad = in;
+        bad.resonanceNorm = std::numeric_limits<double>::quiet_NaN();
+        a = b.stepForTest(bad, 20.0);
+        EXPECT_FALSE(a.active);
+        EXPECT_EQ(a.tier, WatchdogTier::Cooldown);
+        EXPECT_EQ(a.tickCount, ticks);
+        EXPECT_FALSE(b.numericalFault());
+        bad = in;
+        bad.breachImpulse = std::numeric_limits<double>::infinity();
+        a = b.stepForTest(bad, kCooldownMs);   // resumes, then rejects the infinite input again
+        EXPECT_FALSE(a.active);
+        EXPECT_EQ(b.cooldownTrips(), 2u);
+        a = b.stepForTest(in, kCooldownMs);
+        EXPECT_TRUE(a.active);
+        EXPECT_EQ(a.tickCount, ticks + 1u);
+        EXPECT_EQ(b.bioDurationMs(), 25.0);
+    }
+
+    // Conservation fault with persistence.
+    const std::string path = tempBrainPath("fault");
+    removeBrainFiles(path);
+    {
+        BridgeConfig cfg{};
+        cfg.brainPath = path;
+        BioCuratorBridge b;
+        ASSERT_TRUE(b.openForTest(cfg));
+        EXPECT_EQ(b.loadStatus(), BrainLoadStatus::ResetToDefault);
+        CuratorAdvice a = b.stepForTest(in, 20.0);
+        ASSERT_TRUE(a.active);
+        ASSERT_TRUE(b.consolidateForTest(true));
+        const std::vector<uint8_t> good = fileBytes(path);
+        ASSERT_FALSE(good.empty());
+        BioCore::LoadStatus st = BioCore::LoadStatus::ResetToDefault;
+        const uint64_t savedTicks = savedTickCount(path, st);
+        EXPECT_EQ(st, BioCore::LoadStatus::LoadedV15);
+
+        a = b.stepForTest(in, 20.0);
+        ASSERT_TRUE(a.active);
+        b.injectConservationFaultForTest(1e-6);
+        a = b.stepForTest(in, 20.0);
+        EXPECT_FALSE(a.active);
+        EXPECT_EQ(a.tier, WatchdogTier::Cooldown);
+        EXPECT_TRUE(b.numericalFault());
+        const uint64_t faultedTicks = a.tickCount;
+
+        // The faulted state is never written.
+        EXPECT_FALSE(b.consolidateForTest(true));
+        EXPECT_EQ(fileBytes(path), good);
+
+        // Resume: reset + reload of the last good file (not a continuation of the faulted state).
+        a = b.stepForTest(in, kCooldownMs);
+        EXPECT_TRUE(a.active);
+        EXPECT_FALSE(b.numericalFault());
+        EXPECT_EQ(a.tickCount, savedTicks + 1u);
+        EXPECT_LT(a.tickCount, faultedTicks + 1u);
+
+        // A repeated numerical fault latches Disabled; stop() then saves nothing.
+        b.injectConservationFaultForTest(1e-6);
+        a = b.stepForTest(in, 20.0);
+        EXPECT_FALSE(a.active);
+        EXPECT_EQ(a.tier, WatchdogTier::Disabled);
+        EXPECT_TRUE(b.numericalFault());
+        const uint32_t saves = b.completedSaves();
+        b.stop();
+        b.stop();
+        EXPECT_EQ(b.completedSaves(), saves);
+        EXPECT_EQ(fileBytes(path), good);
+    }
+    removeBrainFiles(path);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Bounded modulators and the bit-identical fallback of an inactive advice.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, Modulators_BoundedAndNeutralFallback) {
+    using AiProtocols::ProtocolKind;
+    const CuratorAdvice off{};
+    EXPECT_FALSE(off.active);
+    EXPECT_EQ(off.protocolBias, ProtocolBias::Neutral);
+    EXPECT_EQ(off.robotTactic, RobotTacticHint::Hold);
+    EXPECT_EQ(off.stagePressureBias, 0.0f);
+    EXPECT_FALSE(off.triggerSlowMoSalience);
+
+    // 1. AiProtocols.
+    for (const std::size_t balls : {std::size_t{1}, std::size_t{2}, AiProtocols::kMaxBalls}) {
+        for (const unsigned int incidents : {0u, 1u, 2u, 5u}) {
+            unsigned int base[5] = {}, stab[5] = {}, esc[5] = {};
+            for (unsigned int r = 0; r < 200u; ++r) {
+                const ProtocolKind k3 = AiProtocols::selectNextProtocol(balls, incidents, r);
+                EXPECT_EQ(AiProtocols::selectNextProtocolWithBias(balls, incidents, r, 0), k3);
+                EXPECT_EQ(AiProtocols::selectNextProtocolWithBias(balls, incidents, r, static_cast<int8_t>(off.protocolBias)), k3);
+                if (r >= 100u) continue;
+                ++base[static_cast<int>(k3)];
+                ++stab[static_cast<int>(AiProtocols::selectNextProtocolWithBias(balls, incidents, r, -1))];
+                ++esc[static_cast<int>(AiProtocols::selectNextProtocolWithBias(balls, incidents, r, 1))];
+                // Out-of-range bias values act like their sign.
+                EXPECT_EQ(AiProtocols::selectNextProtocolWithBias(balls, incidents, r, -7),
+                          AiProtocols::selectNextProtocolWithBias(balls, incidents, r, -1));
+                EXPECT_EQ(AiProtocols::selectNextProtocolWithBias(balls, incidents, r, 9),
+                          AiProtocols::selectNextProtocolWithBias(balls, incidents, r, 1));
+            }
+            const AiProtocols::ProtocolWeights w = AiProtocols::baseProtocolWeights(balls, incidents);
+            EXPECT_EQ(base[static_cast<int>(ProtocolKind::Split)], w.split);
+            EXPECT_EQ(base[static_cast<int>(ProtocolKind::OverheatPierce)], w.overheat);
+            EXPECT_EQ(base[static_cast<int>(ProtocolKind::MagLock)], w.magLock);
+            EXPECT_EQ(base[static_cast<int>(ProtocolKind::LimiterOff)], w.limiter);
+            const int mag = static_cast<int>(ProtocolKind::MagLock);
+            EXPECT_EQ(stab[mag], base[mag] + AiProtocols::kProtocolBiasShiftPct);
+            EXPECT_EQ(esc[mag], base[mag] - AiProtocols::kProtocolBiasShiftPct);
+            for (const ProtocolKind k : {ProtocolKind::Split, ProtocolKind::OverheatPierce, ProtocolKind::LimiterOff}) {
+                const int i = static_cast<int>(k);
+                EXPECT_LE(stab[i], base[i]);
+                EXPECT_GE(esc[i], base[i]);
+            }
+            EXPECT_EQ(stab[0] + esc[0], 0u);   // never ProtocolKind::None
+            if (balls >= AiProtocols::kMaxBalls) {
+                EXPECT_EQ(stab[static_cast<int>(ProtocolKind::Split)], 0u);
+                EXPECT_EQ(esc[static_cast<int>(ProtocolKind::Split)], 0u);
+            }
+        }
+    }
+
+    // 2. StageDirector profile: +/-10% capsule speed, Mag-Lock -/+1 s within [5, 12] s.
+    for (unsigned short s = 0; s <= 12; ++s) {
+        const StageDirector::StageProfile p = StageDirector::profileForStage(s);
+        for (const float neutral : {0.0f, off.stagePressureBias, std::numeric_limits<float>::quiet_NaN()}) {
+            const StageDirector::StageProfile q = StageDirector::profileForStage(s, neutral);
+            EXPECT_EQ(q.startSpeedBonusPx, p.startSpeedBonusPx);
+            EXPECT_EQ(q.levelStartMaxSpeed, p.levelStartMaxSpeed);
+            EXPECT_EQ(q.capsuleFallScale, p.capsuleFallScale);
+            EXPECT_EQ(q.magLockDurationSec, p.magLockDurationSec);
+        }
+        for (const float bias : {-5.0f, -1.0f, -0.5f, 0.25f, 1.0f, 3.0f}) {
+            const float clamped = std::fmax(-1.0f, std::fmin(1.0f, bias));
+            const StageDirector::StageProfile q = StageDirector::profileForStage(s, bias);
+            EXPECT_EQ(q.startSpeedBonusPx, p.startSpeedBonusPx);
+            EXPECT_EQ(q.levelStartMaxSpeed, p.levelStartMaxSpeed);
+            EXPECT_FLOAT_EQ(q.capsuleFallScale, p.capsuleFallScale * (1.0f + 0.10f * clamped));
+            EXPECT_LE(std::fabs(q.capsuleFallScale / p.capsuleFallScale - 1.0f), 0.10f + 1e-6f);
+            EXPECT_GE(q.magLockDurationSec, StageDirector::kMagLockMinSec);
+            EXPECT_LE(q.magLockDurationSec, StageDirector::kMagLockMaxSec);
+            EXPECT_FLOAT_EQ(q.magLockDurationSec, std::fmax(5.0f, std::fmin(12.0f, p.magLockDurationSec - clamped)));
+        }
+    }
+
+    // 3. HIGH-SPEED CAPTURE: salience only adds a capture at resonance x4 or more.
+    for (const bool rec : {false, true}) {
+        for (const bool chain : {false, true}) {
+            for (unsigned int res = 1; res <= 8u; ++res) {
+                const bool base = StageDirector::shouldTriggerHighSpeedCapture(rec, chain, res);
+                EXPECT_EQ(StageDirector::shouldTriggerHighSpeedCapture(rec, chain, res, false), base);
+                EXPECT_EQ(StageDirector::shouldTriggerHighSpeedCapture(rec, chain, res, off.triggerSlowMoSalience), base);
+                EXPECT_EQ(StageDirector::shouldTriggerHighSpeedCapture(rec, chain, res, true),
+                          base || res >= StageDirector::kBioSalienceMinResonance);
+            }
+        }
+    }
+    EXPECT_FALSE(StageDirector::shouldTriggerHighSpeedCapture(false, false, 3u, true));
+    EXPECT_TRUE(StageDirector::shouldTriggerHighSpeedCapture(false, false, 4u, true));
+
+    // 4. Robot paddle hints.
+    Phys::ArenaConfig cfg{};
+    Phys::BallState ball{};
+    ball.radius = 8.0f;
+    ball.center = {400.0f, 300.0f};
+    ball.vel = {90.0f, -260.0f};
+    const Phys::Aabb paddle{350.0f, 20.0f, 100.0f, 16.0f};
+    std::vector<Phys::BrickItem> bricks;
+    for (int i = 0; i < 6; ++i) {
+        bricks.push_back(Phys::BrickItem{Phys::Aabb{60.0f + 120.0f * static_cast<float>(i), 520.0f, 60.0f, 20.0f}, true, 1});
+    }
+    const float def = Phys::computeRobotTargetX(ball, paddle, bricks, cfg, 0);
+    EXPECT_EQ(Phys::computeRobotTargetX(ball, paddle, bricks, cfg, 0, 0.0f, -1.0f), def);
+
+    const float halfW = 0.5f * paddle.w;
+    const float landX = Phys::predictBallLandingX(ball, paddle.top() + ball.radius, cfg);
+    const float aimed = Phys::computeRobotTargetX(ball, paddle, bricks, cfg, 0, 0.30f, -1.0f);
+    EXPECT_NE(aimed, def);
+    EXPECT_LE(std::fabs(aimed - landX), 0.80f * halfW + 1e-3f);   // still catches the ball
+    EXPECT_EQ(Phys::computeRobotTargetX(ball, paddle, bricks, cfg, 0, 5.0f, -1.0f), aimed);   // clamped
+    const float narrowed = Phys::computeRobotTargetX(ball, paddle, bricks, cfg, 0, -0.30f, -1.0f);
+    EXPECT_LE(std::fabs(narrowed - landX), std::fabs(def - landX) + 1e-3f);
+
+    // Red Priority: some brick column must move the target; every target still catches the ball.
+    bool moved = false;
+    for (const auto& br : bricks) {
+        const float t = Phys::computeRobotTargetX(ball, paddle, bricks, cfg, 0, 0.0f, br.box.center().x);
+        EXPECT_LE(std::fabs(t - landX), 0.80f * halfW + 1e-3f);
+        moved = moved || (t != def);
+    }
+    EXPECT_TRUE(moved);
+
+    // Dry-bounce anti-loop steering has priority: hints are ignored.
+    for (const unsigned int dry : {1u, 2u, 3u}) {
+        const float d = Phys::computeRobotTargetX(ball, paddle, bricks, cfg, dry);
+        EXPECT_EQ(Phys::computeRobotTargetX(ball, paddle, bricks, cfg, dry, 0.30f, bricks[0].box.center().x), d);
+    }
+
+    // updateRobotPaddle: defaulted hint parameters are bit-identical to the old signature.
+    Phys::PaddleState p1{};
+    p1.box = paddle;
+    Phys::PaddleState p2 = p1;
+    Phys::updateRobotPaddle(p1, ball, bricks, 1.0f / 120.0f, cfg, 0, true);
+    Phys::updateRobotPaddle(p2, ball, bricks, 1.0f / 120.0f, cfg, 0, true, 0.0f, -1.0f);
+    EXPECT_EQ(p1.box.x, p2.box.x);
+    EXPECT_EQ(p1.speed, p2.speed);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Worker lifecycle and .bion persistence (v15 reload, backup recovery restored by the bridge).
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, AsyncWorker_LifecycleAndPersistence) {
+    const std::string path = tempBrainPath("async");
+    removeBrainFiles(path);
+    BridgeConfig cfg{};
+    cfg.brainPath = path;
+
+    // 1. First session: fresh brain, ticks, consolidation + save, idempotent stop with final save.
+    {
+        BioCuratorBridge b;
+        ASSERT_TRUE(b.start(cfg));
+        EXPECT_TRUE(b.isRunning());
+        EXPECT_FALSE(b.start(cfg));
+        ASSERT_TRUE(waitFor([&] { return b.startupComplete(); }));
+        EXPECT_EQ(b.loadStatus(), BrainLoadStatus::ResetToDefault);
+        ASSERT_TRUE(waitFor([&] {
+            b.publishInput(calmInput());
+            return b.pollAdvice().tickCount >= 2u;
+        }));
+        b.raiseFlags(CURATOR_FLAG_STAGE_CLEARED | CURATOR_FLAG_REWARD);
+        b.requestConsolidation(true);
+        ASSERT_TRUE(waitFor([&] { return b.completedSaves() >= 1u; }));
+        EXPECT_GE(b.completedConsolidations(), 1u);
+        EXPECT_TRUE(BioCore::Bion::fileExists(path));
+        b.stop();
+        b.stop();
+        EXPECT_FALSE(b.isRunning());
+        EXPECT_FALSE(b.pollAdvice().active);
+        EXPECT_GE(b.completedSaves(), 2u);   // the final save on stop
+    }
+    BioCore::LoadStatus st = BioCore::LoadStatus::ResetToDefault;
+    const uint64_t savedTicks = savedTickCount(path, st);
+    EXPECT_EQ(st, BioCore::LoadStatus::LoadedV15);
+    EXPECT_GE(savedTicks, 2u);
+
+    // 2. Restart with the same path: v15 load, the tick count continues from the saved state.
+    {
+        BioCuratorBridge b;
+        ASSERT_TRUE(b.start(cfg));
+        ASSERT_TRUE(waitFor([&] { return b.startupComplete(); }));
+        EXPECT_EQ(b.loadStatus(), BrainLoadStatus::LoadedV15);
+        ASSERT_TRUE(waitFor([&] {
+            b.publishInput(calmInput());
+            return b.pollAdvice().tickCount >= savedTicks + 1u;
+        }));
+        b.stop();
+    }
+    ASSERT_TRUE(BioCore::Bion::fileExists(path + ".bak"));
+
+    // 3. Corrupt primary: the bridge recovers from <path>.bak and restores the primary file.
+    {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        ASSERT_NE(f, nullptr);
+        const char junk[] = "not a bion image";
+        EXPECT_EQ(std::fwrite(junk, 1, sizeof(junk), f), sizeof(junk));
+        EXPECT_EQ(std::fclose(f), 0);
+
+        BioCuratorBridge b;
+        ASSERT_TRUE(b.openForTest(cfg));   // the worker's startup, run synchronously
+        EXPECT_EQ(b.loadStatus(), BrainLoadStatus::RecoveredFromBackup);
+        EXPECT_EQ(b.completedSaves(), 1u);
+        EXPECT_TRUE(BioCore::Bion::fileExists(path + ".corrupt"));
+        BioCore::LoadStatus restored = BioCore::LoadStatus::ResetToDefault;
+        static_cast<void>(savedTickCount(path, restored));
+        EXPECT_EQ(restored, BioCore::LoadStatus::LoadedV15);
+        b.stop();   // no tick ran: no final save
+        EXPECT_EQ(b.completedSaves(), 1u);
+    }
+    removeBrainFiles(path);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Stage 2 polish: v14 migration keeps the axonal delay of unchanged slots and enforces Dale's law;
+// a failed .corrupt quarantine still falls back cleanly to <path>.bak.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCoreStage2Polish, MigrateV14_DelayAndDale) {
+    using BioCore::BioCuratorBrain;
+    BioCuratorBrain a(kDefaultSeed);
+    a.stepSync(BioCore::kCuratorTick_ms, BioCore::CuratorInput{});
+    const BioCore::SynapseHotCSR& SA = a.engine().synapses();
+    uint32_t exc = BioCore::kCuratorMaxSynapses;
+    for (uint32_t s = 0; s < BioCore::kCuratorMaxSynapses && exc == BioCore::kCuratorMaxSynapses; ++s) {
+        if (SA.syn_enabled[s] != 0u && SA.nt[s] != BioCore::NT_GABA) exc = s;
+    }
+    ASSERT_LT(exc, BioCore::kCuratorMaxSynapses);
+    uint32_t inhNeuron = BioCore::kCuratorNeurons;
+    for (uint32_t n = 0; n < BioCore::kCuratorNeurons && inhNeuron == BioCore::kCuratorNeurons; ++n) {
+        if (a.isInhibitory(n)) inhNeuron = n;
+    }
+    ASSERT_LT(inhNeuron, BioCore::kCuratorNeurons);
+
+    // Same endpoints, new valid delay: the migrated slot takes it.
+    BioCore::Bion::BionDocument doc = a.exportDocument();
+    const float newDelay = (doc.synapses[exc].delay == 3.0f) ? 2.5f : 3.0f;
+    doc.synapses[exc].delay = newDelay;
+    std::vector<uint8_t> v14;
+    ASSERT_EQ(BioCore::Bion::encode(doc, v14), BioCore::Bion::Status::Ok);
+    BioCuratorBrain m(7);
+    BioCore::LoadStatus st = BioCore::LoadStatus::ResetToDefault;
+    ASSERT_TRUE(m.decodeImage(v14.data(), v14.size(), st));
+    EXPECT_EQ(st, BioCore::LoadStatus::MigratedV14);
+    const BioCore::SynapseHotCSR& SM = m.engine().synapses();
+    EXPECT_EQ(SM.delay_ms[exc], static_cast<double>(newDelay));
+    EXPECT_EQ(SM.delay_ticks[exc], static_cast<int64_t>(std::llround(static_cast<double>(newDelay) / m.engine().dtFast())));
+    const BioCore::CuratorStepResult r = m.stepSync(BioCore::kCuratorTick_ms, BioCore::CuratorInput{});
+    EXPECT_LE(r.max_conservation_err, kConservationLimit);
+
+    // Dale's law: an excitatory slot driven by an inhibitory neuron is rejected, state untouched.
+    std::vector<uint8_t> before;
+    ASSERT_TRUE(m.encodeImage(before));
+    doc = a.exportDocument();
+    doc.synapses[exc].pre_segment = a.preSegment(inhNeuron);
+    ASSERT_EQ(BioCore::Bion::encode(doc, v14), BioCore::Bion::Status::Ok);
+    EXPECT_FALSE(m.decodeImage(v14.data(), v14.size(), st));
+    std::vector<uint8_t> after;
+    ASSERT_TRUE(m.encodeImage(after));
+    EXPECT_EQ(after, before);
+}
+
+TEST(BioCoreStage2Polish, QuarantineFailure_FallsBackToBackup) {
+    namespace fs = std::filesystem;
+    using BioCore::BioCuratorBrain;
+    const std::string path = tempBrainPath("quarantine");
+    removeBrainFiles(path);
+    std::error_code ec;
+    fs::remove_all(fs::path(path + ".corrupt"), ec);
+
+    BioCuratorBrain b(kDefaultSeed);
+    b.stepSync(BioCore::kCuratorTick_ms, BioCore::CuratorInput{});
+    ASSERT_TRUE(b.saveAtomic(path));
+    b.stepSync(BioCore::kCuratorTick_ms, BioCore::CuratorInput{});
+    ASSERT_TRUE(b.saveAtomic(path));   // first image -> <path>.bak
+    const std::vector<uint8_t> bak = fileBytes(path + ".bak");
+    ASSERT_FALSE(bak.empty());
+
+    // Corrupt primary, and a non-empty directory where the quarantine rename would go.
+    {
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        ASSERT_NE(f, nullptr);
+        const char junk[] = "corrupt";
+        EXPECT_EQ(std::fwrite(junk, 1, sizeof(junk), f), sizeof(junk));
+        EXPECT_EQ(std::fclose(f), 0);
+    }
+    ASSERT_TRUE(fs::create_directories(fs::path(path + ".corrupt") / "keep"));
+
+    BioCuratorBrain c(1);
+    EXPECT_EQ(c.loadValidated(path, kDefaultSeed), BioCore::LoadStatus::RecoveredFromBackup);
+    EXPECT_FALSE(BioCore::Bion::fileExists(path));   // removed instead of quarantined
+    EXPECT_EQ(fileBytes(path + ".bak"), bak);        // the backup is only read
+    EXPECT_EQ(c.tickCount(), 1u);
+
+    fs::remove_all(fs::path(path + ".corrupt"), ec);
+    removeBrainFiles(path);
+}

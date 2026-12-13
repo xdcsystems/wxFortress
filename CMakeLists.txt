@@ -60,6 +60,8 @@ endif()
 
 set( TODO ON CACHE BOOL "Enable compiletime TODO messages" )
 
+option( WXFORTRESS_ENABLE_BIOCORE "Integrate BioCore living AI Curator into wxFortress" OFF )
+
 set( RESOURCE_INSTALL_DIR "" CACHE PATH "Path to install resources to (leave empty for running uninstalled)" )
 
 if( NOT CMAKE_ARCHIVE_OUTPUT_DIRECTORY )
@@ -185,6 +187,12 @@ target_link_libraries(
     OpenAL::OpenAL
     FFmpeg::FFmpeg
 )
+
+# BioCore living AI Curator (opt-in). external/BioCore itself is always built (ut_BioCore).
+if( WXFORTRESS_ENABLE_BIOCORE )
+    target_compile_definitions( ${PROJECT_NAME} PRIVATE WXFORTRESS_ENABLE_BIOCORE=1 )
+    target_link_libraries( ${PROJECT_NAME} wxfortress_biocore )
+endif()
 if( UNIX )
     set_target_properties( ${PROJECT_NAME} PROPERTIES
         BUILD_RPATH "$ORIGIN"

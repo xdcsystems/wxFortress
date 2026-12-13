@@ -278,6 +278,123 @@ namespace AiProtocols
         return ProtocolKind::LimiterOff;
     }
 
+    // Percent weights (sum 100) of the 3-arg selectNextProtocol() distribution.
+    struct ProtocolWeights
+    {
+        unsigned int split { 0u };
+        unsigned int overheat { 0u };
+        unsigned int magLock { 0u };
+        unsigned int limiter { 0u };
+    };
+
+    inline constexpr unsigned int kProtocolBiasShiftPct = 15u;
+
+    inline ProtocolWeights baseProtocolWeights( std::size_t activeBallCount, unsigned int stageIncidents ) noexcept
+    {
+        ProtocolWeights w {};
+        if ( stageIncidents >= 2u )
+        {
+            w.magLock = 35u;
+            w.split = 30u;
+            w.overheat = 20u;
+            w.limiter = 15u;
+        }
+        else
+        {
+            w.split = 30u;
+            w.overheat = 25u;
+            w.magLock = 23u;
+            w.limiter = 22u;
+        }
+        if ( activeBallCount >= kMaxBalls )
+        {
+            w.limiter += w.split;
+            w.split = 0u;
+        }
+        return w;
+    }
+
+    // Bounded Curator bias over the protocol distribution:
+    //    0 (Neutral):   exactly selectNextProtocol() (bit-identical).
+    //   -1 (Stabilize): +15 percentage points to MagLock, taken proportionally from the risky kinds.
+    //   +1 (Escalate):  -15 points from MagLock, spread over OverheatPierce / LimiterOff / Split
+    //                   (Split only while another ball may still be added).
+    inline ProtocolKind selectNextProtocolWithBias(
+        std::size_t activeBallCount,
+        unsigned int stageIncidents,
+        unsigned int roll0To99,
+        std::int8_t protocolBias ) noexcept
+    {
+        if ( protocolBias == 0 )
+            return selectNextProtocol( activeBallCount, stageIncidents, roll0To99 );
+
+        ProtocolWeights w = baseProtocolWeights( activeBallCount, stageIncidents );
+        const bool canSplit = ( activeBallCount < kMaxBalls );
+
+        if ( protocolBias < 0 )
+        {
+            const unsigned int risky = w.split + w.overheat + w.limiter;
+            const unsigned int shift = ( std::min )( kProtocolBiasShiftPct, risky );
+            if ( shift > 0u )
+            {
+                unsigned int* parts[ 3 ] = { &w.split, &w.overheat, &w.limiter };
+                unsigned int taken = 0u;
+                for ( unsigned int* p : parts )
+                {
+                    const unsigned int t = ( *p * shift ) / risky;
+                    *p -= t;
+                    taken += t;
+                }
+                // Integer remainder from the largest remaining risky weight.
+                while ( taken < shift )
+                {
+                    unsigned int* largest = parts[ 0 ];
+                    for ( unsigned int* p : parts )
+                    {
+                        if ( *p > *largest )
+                            largest = p;
+                    }
+                    if ( *largest == 0u )
+                        break;
+                    --*largest;
+                    ++taken;
+                }
+                w.magLock += taken;
+            }
+        }
+        else
+        {
+            const unsigned int shift = ( std::min )( kProtocolBiasShiftPct, w.magLock );
+            w.magLock -= shift;
+            const unsigned int targets = canSplit ? 3u : 2u;
+            const unsigned int each = shift / targets;
+            unsigned int rest = shift - each * targets;
+            w.overheat += each;
+            w.limiter += each;
+            if ( canSplit )
+                w.split += each;
+            if ( rest > 0u )
+            {
+                ++w.overheat;
+                --rest;
+            }
+            if ( rest > 0u )
+                ++w.limiter;
+        }
+
+        const unsigned int r = roll0To99 % 100u;
+        unsigned int edge = w.split;
+        if ( r < edge )
+            return ProtocolKind::Split;
+        edge += w.overheat;
+        if ( r < edge )
+            return ProtocolKind::OverheatPierce;
+        edge += w.magLock;
+        if ( r < edge )
+            return ProtocolKind::MagLock;
+        return ProtocolKind::LimiterOff;
+    }
+
     inline bool aabbOverlap( const Shapes::Physics::Aabb& a, const Shapes::Physics::Aabb& b ) noexcept
     {
         return a.left() < b.right() &&

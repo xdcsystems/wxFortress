@@ -15,6 +15,7 @@
 #include <glm/common.hpp>
 #include <glm/trigonometric.hpp>
 
+#include "App.h"
 #include "Common/defs.h"
 #include "Common/ScopeExit.hpp"
 #include "Base.h"
@@ -43,6 +44,14 @@ namespace
 {
     constexpr float kInitialBallSpeedPxPerSec =
         ( BEGIN_BALL_VELOCITY * 1000.0f ) / static_cast<float>( DEFAULT_DELTATIME ); // 187.5 px/s (3 px / 16 ms)
+
+    // BioCore Curator observation counters and hint gates.
+    constexpr float kCuratorBrickRateTauSec = 2.0f;
+    constexpr float kCuratorSkillShotDecaySec = 2.0f;
+    constexpr float kCuratorBreachDecaySec = 3.0f;
+    constexpr float kCuratorDryBounceNorm = 5.0f;
+    constexpr unsigned int kCuratorHintDryBounceLimit = 2u;
+    constexpr float kCuratorSkillShotAim = Physics::kRobotAimOffsetMax;
 }
 
 ShapesManager::ShapesManager( wxWindow* parent, const rendererPtr& spriteRenderer )
@@ -62,11 +71,65 @@ ShapesManager::ShapesManager( wxWindow* parent, const rendererPtr& spriteRendere
     primary.state.radius = m_ball->radius();
     m_balls.push_back( primary );
 
-    if ( wxTheApp && wxTheApp->argc > 1 )
+    // CLI flags are parsed once in App::OnInit() (any position: --no-biocore --robot works).
+    if ( wxTheApp )
+        m_isRobot = wxGetApp().isRobotRequested();
+}
+
+bool ShapesManager::curatorHintsAllowed() const noexcept
+{
+    return m_curatorAdvice.active && !m_protocols.isOverheatActive() && m_robotDryBounces < kCuratorHintDryBounceLimit;
+}
+
+float ShapesManager::curatorPreferredRedTargetX() const
+{
+    // X center of the lowest (nearest to the manipulator) alive RED reactive cell; -1 = none.
+    float bestX = -1.0f;
+    float bestY = 0.0f;
+    for ( const auto& brick : m_bricks->items() )
     {
-        const std::string param { wxTheApp->argv[ 1 ] };
-        m_isRobot = param == "--robot";
+        if ( !brick->isAlive() ||
+             BrickMechanics::roleForType( static_cast<unsigned char>( brick->type() ) ) != BrickMechanics::BrickRole::ReactiveCell )
+            continue;
+        const Physics::Aabb box = brick->bounds();
+        if ( bestX < 0.0f || box.y < bestY )
+        {
+            bestX = box.center().x;
+            bestY = box.y;
+        }
     }
+    return bestX;
+}
+
+StageDirector::StageProfile ShapesManager::curatorStageProfile() const noexcept
+{
+    return StageDirector::profileForStage( m_stage, m_curatorAdvice.active ? m_curatorAdvice.stagePressureBias : 0.0f );
+}
+
+void ShapesManager::stepCuratorCounters( float dtSec, unsigned int bricksDestroyed ) noexcept
+{
+    if ( !( dtSec > 0.0f ) )
+        return;
+    const float keep = std::exp( -dtSec / kCuratorBrickRateTauSec );
+    m_curatorBrickRate = m_curatorBrickRate * keep + static_cast<float>( bricksDestroyed ) / kCuratorBrickRateTauSec;
+    m_curatorSkillShotImpulse = ( std::max )( 0.0f, m_curatorSkillShotImpulse - dtSec / kCuratorSkillShotDecaySec );
+    m_curatorBreachImpulse = ( std::max )( 0.0f, m_curatorBreachImpulse - dtSec / kCuratorBreachDecaySec );
+}
+
+BioCurator::InputSnapshot ShapesManager::curatorSnapshot() const noexcept
+{
+    BioCurator::InputSnapshot in {};
+    in.brickBreakRate = static_cast<double>( m_curatorBrickRate );
+    const unsigned int mult = m_resonance.multiplier();
+    in.resonanceNorm = ( Resonance::kMaxMultiplier > 1u && mult > 1u )
+        ? static_cast<double>( mult - 1u ) / static_cast<double>( Resonance::kMaxMultiplier - 1u )
+        : 0.0;
+    in.dryBouncePressure =
+        std::clamp( static_cast<double>( m_robotDryBounces ) / static_cast<double>( kCuratorDryBounceNorm ), 0.0, 1.0 );
+    in.breachImpulse = static_cast<double>( m_curatorBreachImpulse );
+    in.skillShotImpulse = static_cast<double>( m_curatorSkillShotImpulse );
+    in.stageIndex = m_stage;
+    return in;
 }
 
 void ShapesManager::loadLevel( unsigned short level, unsigned short stage )
@@ -180,7 +243,7 @@ void ShapesManager::activateProtocol( AiProtocols::ProtocolKind kind )
     if ( kind == AiProtocols::ProtocolKind::None )
         return;
 
-    const StageDirector::StageProfile stageProfile = StageDirector::profileForStage( m_stage );
+    const StageDirector::StageProfile stageProfile = curatorStageProfile();
     m_protocols.activate( kind, stageProfile.magLockDurationSec );
 
     if ( kind == AiProtocols::ProtocolKind::Split && !m_balls.empty() )
@@ -488,6 +551,15 @@ void ShapesManager::updatePaddleInput( float dtSec, int remainingSteps )
         for ( const auto& b : m_balls )
             m_robotBallScratch.push_back( b.state );
         const std::size_t primaryIdx = AiProtocols::selectPrimaryBallIndex( m_robotBallScratch, m_paddleState.box.top() );
+        float aimOffsetNorm = 0.0f;
+        float preferredTargetX = -1.0f;
+        if ( curatorHintsAllowed() )
+        {
+            if ( m_curatorAdvice.robotTactic == BioCurator::RobotTacticHint::SkillShot )
+                aimOffsetNorm = kCuratorSkillShotAim;
+            else if ( m_curatorAdvice.robotTactic == BioCurator::RobotTacticHint::RedPriority )
+                preferredTargetX = curatorPreferredRedTargetX();
+        }
         Physics::updateRobotPaddle(
             m_paddleState,
             m_balls[ primaryIdx ].state,
@@ -495,7 +567,9 @@ void ShapesManager::updatePaddleInput( float dtSec, int remainingSteps )
             dtSec,
             paddleCfg,
             m_robotDryBounces,
-            !m_protocols.isOverheatActive() );
+            !m_protocols.isOverheatActive(),
+            aimOffsetNorm,
+            preferredTargetX );
     }
 
     m_board->moveTo( m_paddleState.box.x, m_paddleState.box.y );
@@ -587,6 +661,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
             const float ballRadius = m_ball->radius();
             const unsigned int scoreMult = m_protocols.scoreMultiplier();
             const bool pierceActive = m_protocols.isPierceActive();
+            unsigned int curatorBricksDestroyed = 0u;
             std::vector<bool> lostFlags( m_balls.size(), false );
 
             for ( std::size_t ballIdx = 0u; ballIdx < m_balls.size(); ++ballIdx )
@@ -639,6 +714,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                     if ( ev.skillShot )
                     {
                         skillShotAny = true;
+                        m_curatorSkillShotImpulse = 1.0f;
                         m_paddleRecoil.trigger( Resonance::PaddleRecoil::kMaxOffsetPx );
                         m_paddleSkillFlashSec = 0.16f;
                         m_currentBallSpeed = std::clamp(
@@ -686,6 +762,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                     auto awardDestruction = [ & ]( const brickPtr& destroyedBrick )
                     {
                         m_explosions->add( destroyedBrick );
+                        ++curatorBricksDestroyed;
                         const auto role = BrickMechanics::roleForType( static_cast<unsigned char>( destroyedBrick->type() ) );
                         Resonance::HitResult hit = m_resonance.onBrickHit();
                         unsigned int scoreAward = hit.scoreDelta;
@@ -702,10 +779,12 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                                  m_capsules.size() < AiProtocols::kMaxActiveCapsules )
                             {
                                 const auto box = destroyedBrick->bounds();
-                                const auto kind = AiProtocols::selectNextProtocol(
+                                const auto kind = AiProtocols::selectNextProtocolWithBias(
                                     m_balls.size(),
                                     m_stageIncidents,
-                                    protocolRollDist( protocolRng ) );
+                                    protocolRollDist( protocolRng ),
+                                    m_curatorAdvice.active ? static_cast<std::int8_t>( m_curatorAdvice.protocolBias )
+                                                           : std::int8_t { 0 } );
                                 AiProtocols::ProtocolCapsule cap {};
                                 cap.kind = kind;
                                 cap.box = {
@@ -714,7 +793,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                                     AiProtocols::kCapsuleWidth,
                                     AiProtocols::kCapsuleHeight
                                 };
-                                cap.fallSpeed = AiProtocols::kCapsuleFallSpeed * StageDirector::profileForStage( m_stage ).capsuleFallScale;
+                                cap.fallSpeed = AiProtocols::kCapsuleFallSpeed * curatorStageProfile().capsuleFallScale;
                                 cap.active = true;
                                 m_capsules.push_back( cap );
                                 m_protocols.spawnCooldownSec = AiProtocols::kCapsuleSpawnCooldownSec;
@@ -850,6 +929,8 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                 if ( ev.ballLost )
                     lostFlags[ ballIdx ] = true;
             }
+
+            stepCuratorCounters( dtSec, curatorBricksDestroyed );
 
             if ( hitWallAny )
             {
