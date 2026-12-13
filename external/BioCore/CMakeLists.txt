@@ -25,7 +25,10 @@ set( BIOCORE_HEADERS
 )
 
 set( BIOCORE_SOURCES
+    src/BionCodec.cpp
     src/BioSolvers.cpp
+    src/BioModifiers.cpp
+    src/BioBlueprints.cpp
     src/BioEngine.cpp
 )
 

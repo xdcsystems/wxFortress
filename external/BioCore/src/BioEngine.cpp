@@ -99,6 +99,8 @@ bool BioEngine::finalize() {
     hot_.resize(n);
     cold_.assign(n, SegmentCold{});
     C_m_.assign(n, 0.0);
+    ghk_cache_.assign(n * kGhkCacheStride, 0.0);
+    sg_B_.assign(4 * n, 1.0);
     std::vector<SegmentGeometry> geom(n);
     std::vector<uint8_t> types(n);
     for (std::size_t s = 0; s < n; ++s) {
@@ -112,6 +114,7 @@ bool BioEngine::finalize() {
         hot_.vol[s] = geom[s].vol_um3;
         hot_.vol_inv[s] = 1.0 / geom[s].vol_um3;
         hot_.vol_extra[s] = geom[s].vol_um3 * kExtraVolumeRatio;
+        hot_.vol_extra_inv[s] = hot_.vol_extra[s] > 0.0 ? 1.0 / hot_.vol_extra[s] : 0.0;
         hot_.V_m[s] = sp.V_init_mV;
         for (int ion = 0; ion < kIonCount; ++ion) {
             hot_.intra(s, ion) = sp.intra[static_cast<std::size_t>(ion)];
@@ -259,13 +262,31 @@ KernelContext BioEngine::makeContext(Tier tier, double dt_ms) {
     ctx.mods = &mods_;
     ctx.syn = &syn_;
     ctx.rng = &rng_;
-    ctx.k = k_;
+    ctx.setConstants(k_);
     ctx.tier = tier;
     ctx.dt_ms = dt_ms;
     ctx.gate_dt_ms = (tier == Tier::Fast && fast_step_counter_ == 0) ? 0.5 * dt_ms : dt_ms;
     ctx.t_ms = t_ms_;
     ctx.fast_step = fast_step_counter_;
+    ctx.ghk_cache = (tier == Tier::Fast && !ghk_cache_.empty()) ? ghk_cache_.data() : nullptr;
+    ctx.gates = (tier == Tier::Fast && cfg_.gate_tables) ? &gate_tables_ : nullptr;
     return ctx;
+}
+
+void BioEngine::refreshGhkCache() noexcept {
+    const double scale = k_.F * 1e-3 / (k_.R * k_.T);
+    for (std::size_t s = 0; s < hot_.count; ++s) {
+        double* q = ghk_cache_.data() + s * kGhkCacheStride;
+        for (int za = 1; za <= 2; ++za) {
+            const double u = static_cast<double>(za) * scale * hot_.V_m[s];
+            const double Bp = bernoulli(u);
+            q[0] = u;
+            q[1] = Bp;
+            q[2] = bernoulliDerivFromValue(u, Bp);
+            q[3] = bernoulliDerivFromValue(-u, Bp + u);
+            q += 4;
+        }
+    }
 }
 
 bool BioEngine::runKernels(Tier tier, double dt_ms) {
@@ -369,6 +390,7 @@ void BioEngine::stepFast() {
     // 2. Membrane currents and gating (grouped-by-type kernels).
     hot_.I_buffer.fill(0.0);
     hot_.G_buffer.fill(0.0);
+    refreshGhkCache();
     if (runKernels(Tier::Fast, dt)) smooth = true;
     for (std::size_t s = 0; s < n; ++s) {
         cold_[s].ATP_level = clampValue(cold_[s].ATP_level, kAtpMin_mM, kAtpMax_mM);
@@ -401,12 +423,20 @@ void BioEngine::stepFast() {
 
     // 5. Implicit Scharfetter-Gummel axial ion transport with V^{n+1}.
     if (cfg_.axial_ion_transport && (topo_.roots.size() < n || !topo_.loop_edges.empty())) {
+        double* B1p = sg_B_.data();
+        double* B1m = B1p + n;
+        double* B2p = B1m + n;
+        double* B2m = B2p + n;
+        sgEdgeBernoulli(topo_, 1, k_, hot_.V_m.data(), B1p, B1m);
+        sgEdgeBernoulli(topo_, 2, k_, hot_.V_m.data(), B2p, B2m);
         for (int ion = 0; ion < kIonCount; ++ion) {
             const double D = kIonDiffusion[static_cast<std::size_t>(ion)];
             if (!(D > 0.0)) continue;
-            sgMolarTransportBE(topo_, ws_, kIonValence[static_cast<std::size_t>(ion)], D, k_,
-                               hot_.V_m.data(), hot_.vol.data(), hot_.intra_ions.data(),
-                               static_cast<std::size_t>(kIonCount), static_cast<std::size_t>(ion), dt);
+            const int z = kIonValence[static_cast<std::size_t>(ion)];
+            const bool two = (z == 2 || z == -2);
+            sgMolarTransportBEPrecomputed(topo_, ws_, z, D, k_, two ? B2p : B1p, two ? B2m : B1m,
+                                          hot_.V_m.data(), hot_.vol.data(), hot_.intra_ions.data(),
+                                          static_cast<std::size_t>(kIonCount), static_cast<std::size_t>(ion), dt);
         }
     }
 

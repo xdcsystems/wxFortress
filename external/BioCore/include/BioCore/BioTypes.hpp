@@ -311,6 +311,7 @@ struct SegmentHotSoA {
     AlignedBuffer<double> vol;        // um^3 intracellular
     AlignedBuffer<double> vol_inv;    // 1/um^3
     AlignedBuffer<double> vol_extra;  // um^3 extracellular shell (vol * kExtraVolumeRatio)
+    AlignedBuffer<double> vol_extra_inv;  // 1/um^3 (0 when there is no shell)
     AlignedBuffer<double> intra_ions; // mM
     AlignedBuffer<double> extra_ions; // mM
     AlignedBuffer<uint32_t> mod_begin; // into ModifierPoolCSR::seg_index
@@ -327,6 +328,7 @@ struct SegmentHotSoA {
         vol.assign(n, 0.0);
         vol_inv.assign(n, 0.0);
         vol_extra.assign(n, 0.0);
+        vol_extra_inv.assign(n, 0.0);
         intra_ions.assign(n * kIonCount, 0.0);
         extra_ions.assign(n * kIonCount, 0.0);
         mod_begin.assign(n, 0u);

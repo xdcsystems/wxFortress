@@ -40,11 +40,25 @@ inline void commitIonFlux(double I_pA, int z, double dt_ms, double F,
 
 inline void commitIonFlux(SegmentHotSoA& hot, std::size_t seg, int ion, double I_pA,
                           double dt_ms, double F) noexcept {
-    const double vin_inv = hot.vol_inv[seg];
-    const double vex = hot.vol_extra[seg];
-    const double vex_inv = vex > 0.0 ? 1.0 / vex : 0.0;
-    commitIonFlux(I_pA, kIonValence[static_cast<std::size_t>(ion)], dt_ms, F, vin_inv, vex_inv,
-                  hot.intra(seg, ion), hot.extra(seg, ion));
+    commitIonFlux(I_pA, kIonValence[static_cast<std::size_t>(ion)], dt_ms, F, hot.vol_inv[seg],
+                  hot.vol_extra_inv[seg], hot.intra(seg, ion), hot.extra(seg, ion));
+}
+
+// Hot-path form with the precomputed amount per charge kFcToAmountScale / (z F) (0 for z = 0).
+inline void commitIonFluxScaled(SegmentHotSoA& hot, std::size_t seg, int ion, double I_pA,
+                                double dt_ms, double amount_per_pA_ms) noexcept {
+    const double n = I_pA * dt_ms * amount_per_pA_ms;
+    hot.intra(seg, ion) -= n * hot.vol_inv[seg];
+    hot.extra(seg, ion) += n * hot.vol_extra_inv[seg];
+}
+
+// B'(x) from a known B(x) without another exponential: B' = (B - B^2) / x - B.
+inline double bernoulliDerivFromValue(double x, double B) noexcept {
+    if (std::abs(x) < 1e-3) {
+        const double x2 = x * x;
+        return -0.5 + x * (1.0 / 6.0 - x2 * (1.0 / 180.0));
+    }
+    return (B - B * B) / x - B;
 }
 
 // ---------------------------------------------------------------------------
@@ -154,6 +168,20 @@ void hinesVoltageBackwardEuler(const HinesTopology& topo, HinesWorkspace& ws,
                                const VoltageStepInput& in, double h_ms,
                                const double* V_start, const double* V_lin,
                                double* V_out) noexcept;
+
+// Per-tree-edge Bernoulli terms for valence magnitude |z|: for position i with a parent,
+// Bp[i] = B(u_i), Bm[i] = B(-u_i), u_i = |z| F (V_i - V_parent) / RT. Shared by every ion
+// species with the same |z| (negative z swaps the two arrays).
+void sgEdgeBernoulli(const HinesTopology& topo, int z_abs, const BioConstants& k,
+                     const double* V_seg, double* Bp, double* Bm) noexcept;
+
+// As sgMolarTransportBE, with precomputed edge Bernoulli terms for |z| (see sgEdgeBernoulli).
+void sgMolarTransportBEPrecomputed(const HinesTopology& topo, HinesWorkspace& ws,
+                                   int z, double D_um2_per_ms, const BioConstants& k,
+                                   const double* Bp_abs, const double* Bm_abs,
+                                   const double* V_seg, const double* vol_seg,
+                                   double* conc, std::size_t stride, std::size_t offset,
+                                   double dt_ms) noexcept;
 
 // Implicit Backward-Euler Scharfetter-Gummel axial transport for one ion species.
 // conc is segment-major with the given stride/offset (SegmentHotSoA::intra_ions layout).

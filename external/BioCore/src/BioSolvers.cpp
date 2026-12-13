@@ -194,6 +194,71 @@ void hinesVoltageStep(const HinesTopology& topo, HinesWorkspace& ws,
     }
 }
 
+void sgEdgeBernoulli(const HinesTopology& topo, int z_abs, const BioConstants& k,
+                     const double* V_seg, double* Bp, double* Bm) noexcept {
+    const double u_scale = static_cast<double>(z_abs) * k.F * 1e-3 / (k.R * k.T);
+    for (std::size_t i = 0; i < topo.n; ++i) {
+        const int32_t p = topo.parent[i];
+        if (p < 0) {
+            Bp[i] = 1.0;
+            Bm[i] = 1.0;
+            continue;
+        }
+        const double u = u_scale * (V_seg[topo.order[i]] - V_seg[topo.order[static_cast<std::size_t>(p)]]);
+        Bp[i] = bernoulli(u);
+        Bm[i] = Bp[i] + u;  // B(-u) = B(u) + u
+    }
+}
+
+void sgMolarTransportBEPrecomputed(const HinesTopology& topo, HinesWorkspace& ws,
+                                   int z, double D_um2_per_ms, const BioConstants& k,
+                                   const double* Bp_abs, const double* Bm_abs,
+                                   const double* V_seg, const double* vol_seg,
+                                   double* conc, std::size_t stride, std::size_t offset,
+                                   double dt_ms) noexcept {
+    if (!(D_um2_per_ms > 0.0) || topo.n == 0 || z == 0) return;
+    const std::size_t n = topo.n;
+    double* diag = ws.diag.data();
+    double* rhs = ws.rhs.data();
+    double* a_up = ws.a_up.data();
+    double* a_down = ws.a_down.data();
+    // For u_z = sign(z) * u_|z|: B(u_z) and B(-u_z).
+    const double* Bplus = z > 0 ? Bp_abs : Bm_abs;
+    const double* Bminus = z > 0 ? Bm_abs : Bp_abs;
+
+    for (std::size_t i = 0; i < n; ++i) {
+        const uint32_t s = topo.order[i];
+        diag[i] = vol_seg[s];
+        rhs[i] = vol_seg[s] * conc[s * stride + offset];
+        a_up[i] = 0.0;
+        a_down[i] = 0.0;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const int32_t p = topo.parent[i];
+        if (p < 0) continue;
+        const double kk = D_um2_per_ms * topo.geom_parent[i] * dt_ms;
+        const double bm = Bminus[i];
+        const double bp = Bplus[i];
+        diag[i] += kk * bm;
+        a_up[i] = -kk * bp;
+        diag[p] += kk * bp;
+        a_down[i] = -kk * bm;
+    }
+    if (!topo.loop_edges.empty()) {
+        const double u_scale = static_cast<double>(z) * k.F * 1e-3 / (k.R * k.T);
+        for (const LoopEdge& e : topo.loop_edges) {
+            const double u = u_scale * (V_seg[e.a] - V_seg[e.b]);
+            const double B = bernoulli(u);
+            const double J = D_um2_per_ms * e.geom_um *
+                             ((B + u) * conc[e.a * stride + offset] - B * conc[e.b * stride + offset]);
+            rhs[topo.pos_of[e.a]] -= dt_ms * J;
+            rhs[topo.pos_of[e.b]] += dt_ms * J;
+        }
+    }
+    hinesSolveGeneral(n, topo.parent.data(), a_up, a_down, diag, rhs);
+    for (std::size_t i = 0; i < n; ++i) conc[topo.order[i] * stride + offset] = rhs[i];
+}
+
 void sgMolarTransportBE(const HinesTopology& topo, HinesWorkspace& ws,
                         int z, double D_um2_per_ms, const BioConstants& k,
                         const double* V_seg, const double* vol_seg,

@@ -37,6 +37,7 @@ struct BioEngineConfig {
     double specific_capacitance_pF_per_um2 = kSpecificCapacitance_pF_per_um2;
     bool rannacher_smoothing = true;
     bool axial_ion_transport = true;
+    bool gate_tables = true;            // Rush-Larsen voltage lookup tables (false: exact formulas)
     bool ecs_bath_relaxation = false;   // open-system ECS relaxation (off for conservation tests)
     double ecs_bath_tau_ms = 2000.0;
     double max_synaptic_delay_ms = 20.0;
@@ -162,6 +163,7 @@ private:
 
     void recomputeRates();
     bool runKernels(Tier tier, double dt_ms);
+    void refreshGhkCache() noexcept;
     void updateActiveSynapsesFast();
     void deliverDelayedTransmitter();
     void mediumTier();
@@ -198,6 +200,9 @@ private:
     ModifierKernelTable kernels_;
     BioRng rng_;
     AlignedBuffer<double> C_m_;   // pF, segment-indexed
+    AlignedBuffer<double> sg_B_;       // per-edge Bernoulli terms: [Bp1 | Bm1 | Bp2 | Bm2] x n
+    AlignedBuffer<double> ghk_cache_;
+    GateTableCache gate_tables_;     // per-engine Rush-Larsen lookup tables (dt keyed)  // per-segment Bernoulli cache (kGhkCacheStride per segment)
     std::vector<CurrentStimulus> stimuli_;
     std::vector<uint8_t> stim_active_;
     std::vector<uint32_t> gap_synapses_;

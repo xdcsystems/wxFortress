@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace BioCore {
@@ -30,6 +31,48 @@ enum class Tier : uint8_t {
     Fast = 0,    // dt_fast (0.025 or 0.05 ms): gating, currents, active synapses
     Medium = 1,  // 0.5 ms: RRP refill, spine Ca, homeostasis
     Slow = 2     // 25 ms: second messengers, kinases, transcription, plasticity
+};
+
+// Voltage lookup table for one Rush-Larsen gate (Boltzmann steady state + bell-shaped tau)
+// at one fixed gating step, as in NEURON's `usetable`: x_inf(V) and 1 - exp(-dt / tau(V))
+// sampled every kGateTableStep_mV on [kGateTableVmin_mV, kGateTableVmax_mV] and linearly
+// interpolated (error < 1e-5 for the Stage 1 gate set). Outside the range the exact formulas
+// are used. Tables are owned per engine (no global state) and are pure functions of
+// (spec, dt), so results stay deterministic.
+inline constexpr double kGateTableVmin_mV = -150.0;
+inline constexpr double kGateTableVmax_mV = 100.0;
+inline constexpr double kGateTableStep_mV = 0.1;
+
+struct GateTable {
+    double key[6] = {};   // vh, k, tau vc, tau w, tau min, tau max
+    bool inact = false;
+    double dt_ms = 0.0;
+    std::vector<double> data;  // interleaved (x_inf, decay) per grid point
+};
+
+class GateTableCache {
+public:
+    // Returns the table for the key, building it on first use (fn fills `data`).
+    template <class BuildFn>
+    const GateTable* get(const double (&key)[6], bool inact, double dt_ms, BuildFn&& build) {
+        for (const std::unique_ptr<GateTable>& t : tables_) {
+            if (t->inact == inact && t->dt_ms == dt_ms && t->key[0] == key[0] && t->key[1] == key[1] &&
+                t->key[2] == key[2] && t->key[3] == key[3] && t->key[4] == key[4] && t->key[5] == key[5]) {
+                return t.get();
+            }
+        }
+        std::unique_ptr<GateTable> t(new GateTable);
+        for (int i = 0; i < 6; ++i) t->key[i] = key[i];
+        t->inact = inact;
+        t->dt_ms = dt_ms;
+        build(*t);
+        tables_.push_back(std::move(t));
+        return tables_.back().get();
+    }
+    void clear() noexcept { tables_.clear(); }
+
+private:
+    std::vector<std::unique_ptr<GateTable>> tables_;
 };
 
 struct KernelContext {
@@ -45,6 +88,25 @@ struct KernelContext {
     double t_ms = 0.0;
     uint64_t fast_step = 0;
     bool discontinuity = false;
+    // Per-segment Bernoulli cache for the GHK exponential at V^n (fast tier only, else null).
+    // Layout [seg * kGhkCacheStride + 4 * (|z| - 1) + k], k: 0 u = |z| F V / RT, 1 B(u),
+    // 2 B'(u), 3 B'(-u). For negative z use u -> -u (swap B(u) <-> B(-u) = B(u) + u).
+    const double* ghk_cache = nullptr;
+    // Per-engine gate lookup tables (fast tier only, else null: exact formulas are used).
+    GateTableCache* gates = nullptr;
+    // kFcToAmountScale / (z F) per ion (0 for z = 0): see commitIonFluxScaled.
+    std::array<double, kIonCount> amount_per_pA_ms{};
+
+    KernelContext() noexcept { setConstants(k); }
+
+    void setConstants(const BioConstants& kc) noexcept {
+        k = kc;
+        for (int i = 0; i < kIonCount; ++i) {
+            const int z = kIonValence[static_cast<std::size_t>(i)];
+            amount_per_pA_ms[static_cast<std::size_t>(i)] =
+                z == 0 ? 0.0 : kFcToAmountScale / (static_cast<double>(z) * kc.F);
+        }
+    }
 
     void flagDiscontinuity() noexcept { discontinuity = true; }
 
@@ -58,9 +120,11 @@ struct KernelContext {
     void addIonCurrent(uint32_t seg, int ion, double I_pA, double G_nS) noexcept {
         hot->I_buffer[seg] += I_pA;
         hot->G_buffer[seg] += G_nS;
-        commitIonFlux(*hot, seg, ion, I_pA, dt_ms, k.F);
+        commitIonFluxScaled(*hot, seg, ion, I_pA, dt_ms, amount_per_pA_ms[static_cast<std::size_t>(ion)]);
     }
 };
+
+inline constexpr std::size_t kGhkCacheStride = 8;
 
 using ModifierKernelFn = void (*)(KernelContext& ctx, uint32_t begin, uint32_t end);
 using SynapseKernelFn = void (*)(KernelContext& ctx);
@@ -89,7 +153,44 @@ inline constexpr double PUMP_GUARD_EPS          = kPumpGuardEpsilon;    // #12
 inline constexpr int KV7_STATE_PIP2      = 6;
 inline constexpr int CAL_STATE_HCDI      = 5;
 inline constexpr int NMDA_STATE_CDI      = 4;
+
+// Receptor activation slot read by the cascade kernels (occupancy / open fraction).
+inline constexpr int RECEPTOR_STATE_ACT  = 0;
+
+// Cx36 gap-junction unit: 30 channels * 14 pS (kGammaCx36_pS) = 0.42 nS reference.
+inline constexpr double CX36_CHANNELS_PER_UNIT = 30.0;
+inline constexpr double CX36_UNIT_G_NS = CX36_CHANNELS_PER_UNIT * kGammaCx36_pS * kPsToNs;
 } // namespace Mech
+
+// Default mechanism densities. Calibrated (see the calibration scenario in the Stage 1
+// tests) so that a closed-ECS soma carrying K2P + NALCN + CLC-2 Cl leak + Na/K pump +
+// PMCA + NCX + KCC2 + Ca leak + Ca buffer + ATP synthesis stays at the BioUnits resting
+// concentrations with V_rest near -68 mV. All densities are per um^2 of membrane
+// (receptors: per synapse). Because every flux of the rest set is proportional to
+// membrane area the balance is independent of the compartment geometry.
+namespace Defaults {
+inline constexpr double kK2pDensity = 0.02;            // K2P channels / um^2 (14 pS each)
+inline constexpr double kNalcnDensity = 0.0030108;     // NALCN channels / um^2 (27 pS each)
+inline constexpr double kClLeakDensity = 0.0144327;    // CLC-2 type Cl- leak channels / um^2 (2.5 pS)
+inline constexpr double kNakDensity = 583.467;         // Na/K pumps / um^2
+inline constexpr double kPmcaDensity = 15.0;           // PMCA pumps / um^2
+inline constexpr double kNcxDensity = 10.0;            // NCX exchangers / um^2
+inline constexpr double kKcc2Density = 300.0;          // KCC2 transporters / um^2
+inline constexpr double kCaLeakDensity = 0.000288258;  // Ca2+ leak channels / um^2 (1 pS)
+inline constexpr double kCaBufferTotal_mM = 0.05;      // total buffer concentration (Kd 0.5 uM)
+inline constexpr double kAtpSynthRate_per_s = 5.0;     // NB_SOMA_ATP: k in dATP/dt = k (5 - ATP)
+// Excitable membrane (channels / um^2).
+inline constexpr double kSomaNav16Density = 12.0;      // somatic Nav1.6
+inline constexpr double kSomaKv11Density = 30.0;       // somatic Kv1.1
+inline constexpr double kAisNav16Density = 150.0;      // AIS Nav1.6, inside [kAisNavDensityMin, kAisNavDensityMax]
+inline constexpr double kAisKv11Density = 60.0;
+inline constexpr double kAxonNav16Density = 40.0;
+inline constexpr double kAxonKv11Density = 60.0;
+// Synaptic receptor counts per synapse.
+inline constexpr double kAmpaPerSynapse = 15.0;
+inline constexpr double kNmdaPerSynapse = 10.0;
+inline constexpr double kGabaaPerSynapse = 20.0;
+} // namespace Defaults
 
 // NMDA Mg2+ block from the live extracellular Mg2+ concentration (defect #3).
 inline double nmdaMgBlock(double V_mV, double mg_out_mM) noexcept {
