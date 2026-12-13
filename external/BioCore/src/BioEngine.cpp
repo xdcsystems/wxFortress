@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace BioCore {
@@ -166,6 +167,9 @@ bool BioEngine::finalize() {
     bouton_epoch_.assign(n, 0u);
     bouton_epoch_now_ = 1;
     bouton_decay_ = {};
+    clear_tau_key_.assign(ns, std::numeric_limits<double>::quiet_NaN());   // NaN: never matches
+    clear_decay_.assign(ns, 0.0);
+    clear_dt_key_ = -1.0;
 
     // Modifiers: physical order grouped by (type, segment, insertion).
     const std::size_t nm = pending_mods_.size();
@@ -284,14 +288,19 @@ void BioEngine::refreshGhkCache() noexcept {
     const double scale = k_.F * 1e-3 / (k_.R * k_.T);
     for (std::size_t s = 0; s < hot_.count; ++s) {
         double* q = ghk_cache_.data() + s * kGhkCacheStride;
-        for (int za = 1; za <= 2; ++za) {
-            const BernoulliPair b = bernoulliPair(static_cast<double>(za) * scale * hot_.V_m[s]);
-            q[0] = b.Bp;
-            q[1] = b.Bm;
-            q[2] = b.dBp;
-            q[3] = b.dBm;
-            q += 4;
-        }
+        // One expm1 per segment: |z| = 2 uses expm1(2a) = em1 (em1 + 2).
+        const double u = scale * hot_.V_m[s];
+        const double em1 = bioExpm1(std::abs(u));
+        const BernoulliPair b1 = bernoulliPairFromExpm1(u, em1);
+        const BernoulliPair b2 = bernoulliPairFromExpm1(2.0 * u, em1 * (em1 + 2.0));
+        q[0] = b1.Bp;
+        q[1] = b1.Bm;
+        q[2] = b1.dBp;
+        q[3] = b1.dBm;
+        q[4] = b2.Bp;
+        q[5] = b2.Bm;
+        q[6] = b2.dBp;
+        q[7] = b2.dBm;
     }
 }
 
@@ -334,7 +343,7 @@ const BioEngine::BoutonDecay& BioEngine::boutonDecay(double dt_ms) noexcept {
     BoutonDecay& d = bouton_decay_[static_cast<std::size_t>(bouton_decay_next_)];
     bouton_decay_next_ ^= 1;
     // Same factors as rushLarsen() / expDecay() for these constant time constants.
-    auto rl = [dt_ms](double tau) { return (tau <= 1e-12 || dt_ms >= 37.0 * tau) ? 1.0 : -std::expm1(-dt_ms / tau); };
+    auto rl = [dt_ms](double tau) { return (tau <= 1e-12 || dt_ms >= 37.0 * tau) ? 1.0 : -bioExpm1(-dt_ms / tau); };
     d.dt = dt_ms;
     d.m = rl(kCav21MTau_ms);
     d.h = rl(kCav21HTau_ms);
@@ -374,7 +383,7 @@ void BioEngine::boutonStep(uint32_t s, double dt_ms, bool allow_release) {
 
     if (!allow_release) return;
     const double rate = kReleaseRateMax_per_ms * hill(ca * kMmToUm, kSytKd_uM, kSytHill);
-    const double released = syn_.RRP[s] * -std::expm1(-rate * dt_ms);
+    const double released = syn_.RRP[s] * -bioExpm1(-rate * dt_ms);
     if (!(released > 1e-12)) return;
     syn_.RRP[s] -= released;
     const double amount = released * kVesicleNtAmount_mM * syn_.weight[s];
@@ -403,9 +412,18 @@ void BioEngine::deliverDelayedTransmitter() {
     wheel_.drain(fast_step_counter_, [this](const DelayWheel::Event& ev) {
         syn_.cleft_nt[ev.synapse] += ev.amount;
     });
+    if (clear_dt_key_ != dt_fast_) {
+        clear_dt_key_ = dt_fast_;
+        std::fill(clear_tau_key_.begin(), clear_tau_key_.end(), std::numeric_limits<double>::quiet_NaN());
+    }
     for (std::size_t a = 0; a < syn_.active_count; ++a) {
         const uint32_t i = syn_.active[a];
-        syn_.cleft_nt[i] *= expDecay(dt_fast_, syn_.tau_clearance[i]);
+        const double tau = syn_.tau_clearance[i];
+        if (!(tau == clear_tau_key_[i])) {   // first use, new tau or new dt (NaN never matches)
+            clear_tau_key_[i] = tau;
+            clear_decay_[i] = expDecay(dt_fast_, tau);
+        }
+        syn_.cleft_nt[i] *= clear_decay_[i];
     }
 }
 
@@ -467,8 +485,7 @@ void BioEngine::stepFast() {
         double* B1m = B1p + n;
         double* B2p = B1m + n;
         double* B2m = B2p + n;
-        sgEdgeBernoulli(topo_, 1, k_, hot_.V_m.data(), B1p, B1m);
-        sgEdgeBernoulli(topo_, 2, k_, hot_.V_m.data(), B2p, B2m);
+        sgEdgeBernoulli12(topo_, k_, hot_.V_m.data(), B1p, B1m, B2p, B2m);
         for (int ion = 0; ion < kIonCount; ++ion) {
             const double D = kIonDiffusion[static_cast<std::size_t>(ion)];
             if (!(D > 0.0)) continue;
@@ -502,7 +519,7 @@ void BioEngine::mediumTier() {
     for (std::size_t i = 0; i < syn_.count; ++i) {
         if (syn_.type[i] != SYNAPSE_TYPE_CHEMICAL) continue;
         // Vesicle priming.
-        syn_.RRP[i] += (syn_.RRP_max[i] - syn_.RRP[i]) * -std::expm1(-syn_.RRP_recovery[i] * dt_med);
+        syn_.RRP[i] += (syn_.RRP_max[i] - syn_.RRP[i]) * -bioExpm1(-syn_.RRP_recovery[i] * dt_med);
         // Spine Ca2+ strictly from the exact accumulated Ca2+ receptor current (fC, outward +).
         const double n_in = -syn_.spine_ICa_accum[i] * kFcToAmountScale / (2.0 * k_.F);
         syn_.spine_ICa_accum[i] = 0.0;
@@ -520,7 +537,7 @@ void BioEngine::mediumTier() {
     if (syn_.count != 0) ++syn_.spine_avg_samples;
 
     if (cfg_.ecs_bath_relaxation) {
-        const double f = -std::expm1(-dt_med / cfg_.ecs_bath_tau_ms);
+        const double f = -bioExpm1(-dt_med / cfg_.ecs_bath_tau_ms);
         for (std::size_t s = 0; s < hot_.count; ++s) {
             for (int ion = 0; ion < kIonCount; ++ion) {
                 double& c = hot_.extra(s, ion);

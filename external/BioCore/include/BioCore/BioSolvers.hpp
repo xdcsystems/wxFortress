@@ -76,14 +76,28 @@ struct BernoulliPair {
     double dBp;  // B'(u)
     double dBm;  // B'(-u)
 };
-inline BernoulliPair bernoulliPair(double u) noexcept {
+// Same as bernoulliPair(u) from a known em1_abs = expm1(|u|) (ignored when |u| < 1e-4 or
+// |u| > 700). For |z| = 2 the caller can pass expm1(2a) = em1 (em1 + 2) from the |z| = 1 value.
+inline BernoulliPair bernoulliPairFromExpm1(double u, double em1_abs) noexcept {
     const double a = std::abs(u);
-    const double s = bernoulli(a);
+    double s;
+    if (a < 1e-4) {
+        const double a2 = a * a;
+        s = 1.0 - 0.5 * a + a2 * (1.0 / 12.0 - a2 * (1.0 / 720.0));
+    } else if (a > 700.0) {
+        s = 0.0;
+    } else {
+        s = a / em1_abs;
+    }
     const double l = s + a;
     const double ds = bernoulliDerivFromValue(a, s);
     const double dl = -ds - 1.0;
     if (u >= 0.0) return BernoulliPair{s, l, ds, dl};
     return BernoulliPair{l, s, dl, ds};
+}
+inline BernoulliPair bernoulliPair(double u) noexcept {
+    const double a = std::abs(u);
+    return bernoulliPairFromExpm1(u, (a < 1e-4 || a > 700.0) ? 0.0 : bioExpm1(a));
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +213,9 @@ void hinesVoltageBackwardEuler(const HinesTopology& topo, HinesWorkspace& ws,
 // species with the same |z| (negative z swaps the two arrays).
 void sgEdgeBernoulli(const HinesTopology& topo, int z_abs, const BioConstants& k,
                      const double* V_seg, double* Bp, double* Bm) noexcept;
+// Both |z| = 1 and |z| = 2 edge terms from one expm1 per edge (expm1(2a) = em1 (em1 + 2)).
+void sgEdgeBernoulli12(const HinesTopology& topo, const BioConstants& k, const double* V_seg,
+                       double* B1p, double* B1m, double* B2p, double* B2m) noexcept;
 
 // As sgMolarTransportBE, with precomputed edge Bernoulli terms for |z| (see sgEdgeBernoulli).
 void sgMolarTransportBEPrecomputed(const HinesTopology& topo, HinesWorkspace& ws,

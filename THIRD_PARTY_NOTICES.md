@@ -38,4 +38,4 @@ it, requires a **separate agreement with Vitaly A. Feshin**. The license of the 
 wxFortress sources does not apply to `external/BioCore/` and does not relax these terms.
 
 **Tests:** the port is covered by the `ut_BioCore` GoogleTest suite (`tests/ut_BioCore.cpp`,
-66 default tests plus 2 opt-in soak tests), which is part of the `run_tests` target.
+70 default tests plus 2 opt-in soak tests), which is part of the `run_tests` target.

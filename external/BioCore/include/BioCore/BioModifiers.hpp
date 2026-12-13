@@ -195,7 +195,7 @@ inline constexpr double kGabaaPerSynapse = 20.0;
 
 // NMDA Mg2+ block from the live extracellular Mg2+ concentration (defect #3).
 inline double nmdaMgBlock(double V_mV, double mg_out_mM) noexcept {
-    return 1.0 / (1.0 + (mg_out_mM / kNmdaMgKd_mM) * std::exp(-kNmdaMgSlope_per_mV * V_mV));
+    return 1.0 / (1.0 + (mg_out_mM / kNmdaMgKd_mM) * bioExp(-kNmdaMgSlope_per_mV * V_mV));
 }
 
 // Default state vector for a freshly created modifier (fixes defective zero initialisers).

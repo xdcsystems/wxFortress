@@ -99,7 +99,7 @@ struct BellTau { double vc; double w; double tmin; double tmax; };
 // tau(V) = tmin + (tmax - tmin) / cosh((V - vc) / w); constant when tmin == tmax.
 inline double tauBell(double V, const BellTau& b) noexcept {
     if (b.tmax == b.tmin) return b.tmin;
-    const double e = std::exp((V - b.vc) / b.w);
+    const double e = bioExp((V - b.vc) / b.w);
     return b.tmin + (b.tmax - b.tmin) * 2.0 / (e + 1.0 / e);
 }
 
@@ -127,9 +127,10 @@ struct Gate {
             const double pos = (V - kGateTableVmin_mV) * (1.0 / kGateTableStep_mV);
             const double last = static_cast<double>(table->data.size() / 2 - 1);
             if (pos >= 0.0 && pos < last) {
-                const double fl = std::floor(pos);
-                const double f = pos - fl;
-                const double* q = table->data.data() + 2 * static_cast<std::size_t>(fl);
+                // pos is in [0, last): truncation equals floor without a libm call.
+                const std::size_t ip = static_cast<std::size_t>(pos);
+                const double f = pos - static_cast<double>(ip);
+                const double* q = table->data.data() + 2 * ip;
                 const double inf = q[0] + f * (q[2] - q[0]);
                 const double decay = q[1] + f * (q[3] - q[1]);
                 x += (inf - x) * decay;
@@ -159,7 +160,7 @@ inline Gate makeGate(const KernelContext& c, const Boltz& b, const BellTau& t, b
                 const double tau = tauBell(V, t);
                 tab.data[2 * i] = inact ? inactInf(V, b) : actInf(V, b);
                 // Same factor as rushLarsen(): 1 when tau is negligible against dt.
-                tab.data[2 * i + 1] = (tau <= 1e-12 || dt >= 37.0 * tau) ? 1.0 : -std::expm1(-dt / tau);
+                tab.data[2 * i + 1] = (tau <= 1e-12 || dt >= 37.0 * tau) ? 1.0 : -bioExpm1(-dt / tau);
             }
         });
     }
@@ -340,9 +341,9 @@ inline double skTarget(double ca_mM) noexcept {
     return r4 / (1.0 + r4);
 }
 void kSkFn(KernelContext& c, uint32_t b, uint32_t e) {
-    const double dt = c.gate_dt_ms;
+    const double rl = rushLarsenFactor(c.gate_dt_ms, 20.0);
     forMods(c, b, e, [&](uint32_t, uint32_t seg, double dens, double* st) {
-        st[0] = rushLarsen(st[0], skTarget((std::max)(0.0, c.hot->intra(seg, ION_CA))), dt, 20.0);
+        st[0] = rushLarsenApply(st[0], skTarget((std::max)(0.0, c.hot->intra(seg, ION_CA))), rl);
         ghkAddG(c, seg, ION_K, chanG(c, seg, dens, kGammaSk_pS, st[0]));  // Defect #8/#9
     });
 }
@@ -350,11 +351,11 @@ void kSkFn(KernelContext& c, uint32_t b, uint32_t e) {
 // BK: V1/2(Ca) = 110 - 36 ln(1 + Ca/0.5 uM) mV, slope 18 mV, tau 2 ms.
 inline double bkVhalf(double ca_mM) noexcept { return 110.0 - 36.0 * std::log(1.0 + ca_mM / 0.0005); }
 void kBkFn(KernelContext& c, uint32_t b, uint32_t e) {
-    const double dt = c.gate_dt_ms;
+    const double rl = rushLarsenFactor(c.gate_dt_ms, 2.0);
     forMods(c, b, e, [&](uint32_t, uint32_t seg, double dens, double* st) {
         const double V = c.hot->V_m[seg];
         const double vh = bkVhalf((std::max)(0.0, c.hot->intra(seg, ION_CA)));
-        st[0] = rushLarsen(st[0], boltzmannAct(V, vh, 18.0), dt, 2.0);
+        st[0] = rushLarsenApply(st[0], boltzmannAct(V, vh, 18.0), rl);
         ghkAddG(c, seg, ION_K, chanG(c, seg, dens, kGammaBk_pS, st[0]));  // Defect #8/#9
     });
 }
@@ -368,7 +369,7 @@ void kKirFn(KernelContext& c, uint32_t b, uint32_t e) {
         const double ko = c.hot->extra(seg, ION_K);
         if (!(ki > 0.0) || !(ko > 0.0)) return;
         const double EK = rtf * std::log(ko / ki);
-        const double open = 1.0 / (1.0 + std::exp((V - EK + 10.0) / 12.0));
+        const double open = 1.0 / (1.0 + bioExp((V - EK + 10.0) / 12.0));
         const double scale = std::sqrt(ko / kRestExtraK);
         ghkAddG(c, seg, ION_K, chanG(c, seg, dens, kGammaKir_pS, open * scale));  // Defect #8/#9
     });
@@ -382,9 +383,9 @@ double knaTarget(double V, double na_mM) noexcept {
     return r / (1.0 + r) * boltzmannAct(V, -25.0, 40.0);
 }
 void kKnaFn(KernelContext& c, uint32_t b, uint32_t e) {
-    const double dt = c.gate_dt_ms;
+    const double rl = rushLarsenFactor(c.gate_dt_ms, 5.0);
     forMods(c, b, e, [&](uint32_t, uint32_t seg, double dens, double* st) {
-        st[0] = rushLarsen(st[0], knaTarget(c.hot->V_m[seg], c.hot->intra(seg, ION_NA)), dt, 5.0);
+        st[0] = rushLarsenApply(st[0], knaTarget(c.hot->V_m[seg], c.hot->intra(seg, ION_NA)), rl);
         ghkAddG(c, seg, ION_K, chanG(c, seg, dens, kGammaKna_pS, st[0]));
     });
 }
@@ -414,7 +415,7 @@ constexpr CaSpec kCav21{{kCav21MVhalf_mV, kCav21MK_mV}, {0.0, 1.0, kCav21MTau_ms
 constexpr CaSpec kCav31{{-45.0, 5.5}, {-50.0, 20.0, 1.5, 6.0}, {-77.0, 5.0}, {-70.0, 20.0, 10.0, 60.0}, kGammaCav31_pS, 0.0};
 
 inline void caKernel(KernelContext& c, uint32_t b, uint32_t e, const CaSpec& sp) {
-    const double dt = c.gate_dt_ms;
+    const double rl_cdi = rushLarsenFactor(c.gate_dt_ms, 20.0);
     const Gate gm = makeGate(c, sp.m, sp.tm, false);
     const Gate gh = makeGate(c, sp.h, sp.th, true);
     forMods(c, b, e, [&](uint32_t, uint32_t seg, double dens, double* st) {
@@ -424,7 +425,7 @@ inline void caKernel(KernelContext& c, uint32_t b, uint32_t e, const CaSpec& sp)
         if (sp.cdi_kd_mM > 0.0) {
             const double ca = (std::max)(0.0, c.hot->intra(seg, ION_CA));
             double& cdi = st[Mech::CAL_STATE_HCDI];
-            cdi = rushLarsen(cdi, 1.0 / (1.0 + ca / sp.cdi_kd_mM), dt, 20.0);
+            cdi = rushLarsenApply(cdi, 1.0 / (1.0 + ca / sp.cdi_kd_mM), rl_cdi);
         }
         const double cdi_f = sp.cdi_kd_mM > 0.0 ? st[Mech::CAL_STATE_HCDI] : 1.0;
         const double open = st[0] * st[0] * st[1] * cdi_f;
@@ -510,8 +511,11 @@ inline double nakTurnover(double V_mV, double na_i, double k_o, double atp, doub
     const double a3 = kNakK3 * f_k;
     if (!(a1 >= Mech::PUMP_GUARD_EPS) || !(a3 >= Mech::PUMP_GUARD_EPS)) return 0.0;  // Defect #12
     const double eta = kNakZNet * V_mV / rtf_mV;
-    const double a2 = kNakK2 * std::exp(kNakDelta * eta);
-    const double b2 = kNakK2m * std::exp(-(1.0 - kNakDelta) * eta);
+    // kNakDelta = 0.5: exp(-(1 - delta) eta) = 1 / exp(delta eta), one exponential.
+    static_assert(kNakDelta == 0.5, "the reciprocal below assumes a symmetric barrier");
+    const double ea = bioExp(kNakDelta * eta);
+    const double a2 = kNakK2 * ea;
+    const double b2 = kNakK2m / ea;
     const double denom = a3 / a1 + (b2 + a3) / a2 + 1.0 + a3 / kNakK4;
     const double vmax = kNakK3 / (kNakK3 / kNakK1 + 1.0 + kNakK3 / kNakK4);
     return (a3 / denom) / vmax;
@@ -579,8 +583,11 @@ void kNcxFn(KernelContext& c, uint32_t b, uint32_t e) {
         // Defect #11: Ca_i guarded (>= 1e-9 mM) so the activation/denominator terms are finite.
         const double cai = (std::max)(c.hot->intra(seg, ION_CA), Mech::NCX_CA_GUARD_MM);
         const double u = V / rtf;
-        const double ex1 = std::exp(kNcxEta * u);
-        const double ex2 = ex1 * std::exp(-u);                      // exp((eta - 1) u)
+        const double ex1 = bioExp(kNcxEta * u);
+        // exp(-u) = B(u) / B(-u), reusing the per-segment GHK cache (z = +1) when present.
+        const double* gq = c.ghk_cache != nullptr ? c.ghk_cache + seg * kGhkCacheStride : nullptr;
+        const double emu = (gq != nullptr && gq[1] > 0.0) ? gq[0] / gq[1] : bioExp(-u);
+        const double ex2 = ex1 * emu;                               // exp((eta - 1) u)
         const double nai3 = nai * nai * nai;
         const double nao3 = nao * nao * nao;
         const double kd = kNcxKdAct_mM / cai;
@@ -613,7 +620,7 @@ void kKcc2Fn(KernelContext& c, uint32_t b, uint32_t e) {
 // Kd 0.5 uM. state[0] = bound Ca (mM), state[1] = initialised flag. The free + bound total is
 // conserved exactly; the bound pool relaxes towards the exact quadratic equilibrium.
 void kCaBufferFn(KernelContext& c, uint32_t b, uint32_t e) {
-    const double decay = -std::expm1(-c.dt_ms / kBufferTau_ms);
+    const double decay = -bioExpm1(-c.dt_ms / kBufferTau_ms);
     forMods(c, b, e, [&](uint32_t, uint32_t seg, double btot, double* st) {
         if (!(btot > 0.0)) return;
         double& ca = c.hot->intra(seg, ION_CA);
@@ -685,7 +692,7 @@ void kSercaFn(KernelContext& c, uint32_t b, uint32_t e) {
 void kAtpFn(KernelContext& c, uint32_t b, uint32_t e) {
     forMods(c, b, e, [&](uint32_t, uint32_t seg, double k_per_s, double*) {
         SegmentCold& cold = (*c.cold)[seg];
-        const double decay = std::exp(-k_per_s * 1e-3 * c.dt_ms);
+        const double decay = bioExp(-k_per_s * 1e-3 * c.dt_ms);
         double a = kAtpMax_mM + (cold.ATP_level - kAtpMax_mM) * decay;
         cold.ATP_level = clampValue(a, kAtpMin_mM, kAtpMax_mM);
     });
@@ -710,15 +717,16 @@ inline double updateR(double r, double L, const RecSpec& sp, double dt) noexcept
     const double ab = sp.alpha_per_mM_ms * L;
     const double rate = ab + sp.beta_per_ms;
     const double rinf = ab / rate;
-    return rinf + (r - rinf) * std::exp(-rate * dt);
+    return rinf + (r - rinf) * bioExp(-rate * dt);
 }
 
 // AMPA: Na+ and K+ (equal permeability), Ca2+-impermeable. Defect #14: never touches spine_ICa_accum.
 void kAmpaFn(KernelContext& c, uint32_t b, uint32_t e) {
+    const double decay_beta = bioExp(-kAmpaSpec.beta_per_ms * c.dt_ms);   // updateR() at L = 0
     forMods(c, b, e, [&](uint32_t i, uint32_t seg, double dens, double* st) {
         const double L = ligandMM(c, i, seg, kAmpaSpec.nt);
         if (L <= 0.0 && st[0] < 1e-12) { st[0] = 0.0; return; }
-        st[0] = updateR(st[0], L, kAmpaSpec, c.dt_ms);
+        st[0] = L == 0.0 ? st[0] * decay_beta : updateR(st[0], L, kAmpaSpec, c.dt_ms);
         const double g = dens * kAmpaSpec.gamma_pS * kPsToNs * synWeight(c, i) * st[0];
         const double pa = g * kInvT1[ION_K];
         ghkAddPA(c, seg, ION_NA, pa);
@@ -766,10 +774,11 @@ void kNmdaSlowFn(KernelContext& c, uint32_t b, uint32_t e) {
 // GABA-A: Cl- through GHK (ion pool moves) plus a HCO3- ohmic component (HCO3- is not a
 // tracked ion). Never touches spine_ICa_accum (defect #14).
 void kGabaaFn(KernelContext& c, uint32_t b, uint32_t e) {
+    const double decay_beta = bioExp(-kGabaaSpec.beta_per_ms * c.dt_ms);  // updateR() at L = 0
     forMods(c, b, e, [&](uint32_t i, uint32_t seg, double dens, double* st) {
         const double L = ligandMM(c, i, seg, kGabaaSpec.nt);
         if (L <= 0.0 && st[0] < 1e-12) { st[0] = 0.0; return; }
-        st[0] = updateR(st[0], L, kGabaaSpec, c.dt_ms);
+        st[0] = L == 0.0 ? st[0] * decay_beta : updateR(st[0], L, kGabaaSpec, c.dt_ms);
         const double g = dens * kGabaaSpec.gamma_pS * kPsToNs * synWeight(c, i) * st[0];
         if (!(g > 0.0)) return;
         ghkAddG(c, seg, ION_CL, g);
@@ -791,7 +800,7 @@ constexpr MetabSpec kMglur5Spec{NT_GLUTAMATE, 0.01, 300.0};
 constexpr MetabSpec kCb1Spec{NT_ENDOCANNABINOID, 0.0003, 500.0};
 
 inline void metabSlow(KernelContext& c, uint32_t b, uint32_t e, const MetabSpec& sp) {
-    const double decay = -std::expm1(-c.dt_ms / sp.tau_ms);
+    const double decay = -bioExpm1(-c.dt_ms / sp.tau_ms);
     forMods(c, b, e, [&](uint32_t i, uint32_t seg, double, double* st) {
         const double L = ligandTotalMM(c, i, seg, sp.nt);
         const double inf = L > 0.0 ? L / (L + sp.kd_mM) : 0.0;
@@ -895,7 +904,7 @@ inline double linearRelax(double x, double a, double bk, double dt) noexcept {
     const double rate = a + bk;
     if (!(rate > 0.0)) return x;
     const double xs = a / rate;
-    return xs + (x - xs) * std::exp(-rate * dt);
+    return xs + (x - xs) * bioExp(-rate * dt);
 }
 void kDarpp32Slow(KernelContext& c, uint32_t b, uint32_t e) {
     forMods(c, b, e, [&](uint32_t, uint32_t seg, double, double* st) {
@@ -918,7 +927,7 @@ void kDarpp32Slow(KernelContext& c, uint32_t b, uint32_t e) {
 // Defect #13: decay uses the exact factor exp(-dt / tau), never a fixed *0.9 per tick.
 constexpr double kEcbSynth_per_ms = 1.0e-3;
 void kEcbSlow(KernelContext& c, uint32_t b, uint32_t e) {
-    const double decay = std::exp(-c.dt_ms / Mech::ECB_TAU_MS);   // Defect #13
+    const double decay = bioExp(-c.dt_ms / Mech::ECB_TAU_MS);   // Defect #13
     forMods(c, b, e, [&](uint32_t, uint32_t seg, double, double* st) {
         const SegSignals sg = scanSegment(c, seg);
         const double ca = (std::max)(0.0, c.hot->intra(seg, ION_CA));

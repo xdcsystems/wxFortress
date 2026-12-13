@@ -219,6 +219,11 @@ private:
     uint64_t bouton_epoch_now_ = 1;
     std::array<BoutonDecay, 2> bouton_decay_{};
     int bouton_decay_next_ = 0;
+    // Per-synapse cleft clearance factor exp(-dt_fast / tau_clearance), keyed on the tau and
+    // dt it was computed for (tau_clearance stays writable through synapses()).
+    std::vector<double> clear_tau_key_;
+    std::vector<double> clear_decay_;
+    double clear_dt_key_ = -1.0;
 
     double t_ms_ = 0.0;
     uint64_t fast_step_counter_ = 0;

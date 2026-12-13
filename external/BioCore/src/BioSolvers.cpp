@@ -211,6 +211,26 @@ void sgEdgeBernoulli(const HinesTopology& topo, int z_abs, const BioConstants& k
     }
 }
 
+void sgEdgeBernoulli12(const HinesTopology& topo, const BioConstants& k, const double* V_seg,
+                       double* B1p, double* B1m, double* B2p, double* B2m) noexcept {
+    const double u_scale = k.F * 1e-3 / (k.R * k.T);
+    for (std::size_t i = 0; i < topo.n; ++i) {
+        const int32_t p = topo.parent[i];
+        if (p < 0) {
+            B1p[i] = B1m[i] = B2p[i] = B2m[i] = 1.0;
+            continue;
+        }
+        const double u = u_scale * (V_seg[topo.order[i]] - V_seg[topo.order[static_cast<std::size_t>(p)]]);
+        const double em1 = bioExpm1(std::abs(u));
+        const BernoulliPair b1 = bernoulliPairFromExpm1(u, em1);
+        const BernoulliPair b2 = bernoulliPairFromExpm1(2.0 * u, em1 * (em1 + 2.0));
+        B1p[i] = b1.Bp;
+        B1m[i] = b1.Bm;
+        B2p[i] = b2.Bp;
+        B2m[i] = b2.Bm;
+    }
+}
+
 void sgMolarTransportBEPrecomputed(const HinesTopology& topo, HinesWorkspace& ws,
                                    int z, double D_um2_per_ms, const BioConstants& k,
                                    const double* Bp_abs, const double* Bm_abs,

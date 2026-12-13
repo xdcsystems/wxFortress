@@ -2545,6 +2545,167 @@ TEST(BioMath, BernoulliPairIsAccurateForNegativeArguments) {
     EXPECT_NEAR(bernoulliDerivFromValue(-40.0, bernoulli(-40.0)), -bernoulliDeriv(40.0) - 1.0, 1e-15);
 }
 
+namespace {
+// Distance in units in the last place, counting subnormals; +-0 are 0 apart.
+double ulpDistance(double a, double b) {
+    if (a == b) return 0.0;
+    if (std::isnan(a) || std::isnan(b)) return std::numeric_limits<double>::infinity();
+    auto ordered = [](double d) {
+        int64_t i;
+        std::memcpy(&i, &d, sizeof i);
+        return i < 0 ? std::numeric_limits<int64_t>::min() - i : i;
+    };
+    const int64_t ia = ordered(a), ib = ordered(b);
+    return static_cast<double>(ia > ib ? ia - ib : ib - ia);
+}
+} // namespace
+
+// The SSE2 exp / expm1 used on 32-bit x86 (BIOCORE_PORTABLE_EXP) are compiled and checked
+// on every platform against the C library.
+TEST(BioMath, PortableExpSpecialValuesAndRangeGuards) {
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(detail::portableExp(0.0), 1.0);
+    EXPECT_EQ(detail::portableExp(-0.0), 1.0);
+    EXPECT_EQ(detail::portableExpm1(0.0), 0.0);
+    EXPECT_FALSE(std::signbit(detail::portableExpm1(0.0)));
+    EXPECT_EQ(detail::portableExpm1(-0.0), 0.0);
+    EXPECT_TRUE(std::signbit(detail::portableExpm1(-0.0)));
+    EXPECT_EQ(detail::portableExp(inf), inf);
+    EXPECT_EQ(detail::portableExp(-inf), 0.0);
+    EXPECT_EQ(detail::portableExpm1(inf), inf);
+    EXPECT_EQ(detail::portableExpm1(-inf), -1.0);
+    EXPECT_TRUE(std::isnan(detail::portableExp(nan)));
+    EXPECT_TRUE(std::isnan(detail::portableExpm1(nan)));
+    EXPECT_TRUE(std::isnan(detail::portableExp(-nan)));
+    // Overflow boundary: the largest x with a finite result, and the next double above it.
+    const double x_max = detail::kExpOverflow;
+    EXPECT_TRUE(std::isfinite(detail::portableExp(x_max)));
+    EXPECT_LE(ulpDistance(detail::portableExp(x_max), std::exp(x_max)), 2.0);
+    EXPECT_EQ(detail::portableExp(std::nextafter(x_max, inf)), inf);
+    EXPECT_EQ(detail::portableExpm1(std::nextafter(x_max, inf)), inf);
+    // Underflow boundary: smallest subnormal result, then +0.
+    EXPECT_EQ(detail::portableExp(-745.1332191019411), std::numeric_limits<double>::denorm_min());
+    EXPECT_EQ(detail::portableExp(detail::kExpUnderflow), 0.0);
+    EXPECT_EQ(detail::portableExp(-1000.0), 0.0);
+    EXPECT_EQ(detail::portableExpm1(-37.0001), -1.0);
+    EXPECT_EQ(detail::portableExpm1(-700.0), -1.0);
+}
+
+TEST(BioMath, PortableExpWithinTwoUlpOfLibm) {
+    double worst_exp = 0.0, worst_expm1 = 0.0, at_exp = 0.0, at_expm1 = 0.0;
+    auto checkExp = [&](double x) {
+        const double u = ulpDistance(detail::portableExp(x), std::exp(x));
+        if (u > worst_exp) { worst_exp = u; at_exp = x; }
+    };
+    auto checkExpm1 = [&](double x) {
+        const double u = ulpDistance(detail::portableExpm1(x), std::expm1(x));
+        if (u > worst_expm1) { worst_expm1 = u; at_expm1 = x; }
+    };
+    BioRng rng(20260412u);
+    for (int i = 0; i < 100000; ++i) {                 // whole finite range
+        const double x = -745.0 + 1454.7 * rng.nextUniform01();
+        checkExp(x);
+        checkExpm1(x);
+    }
+    for (int i = 0; i < 100000; ++i) {                 // physiological range and k = +-1
+        const double x = -40.0 + 80.0 * rng.nextUniform01();
+        checkExp(x);
+        checkExpm1(x);
+        checkExpm1(-1.1 + 2.2 * rng.nextUniform01());
+    }
+    for (int i = 0; i <= 20000; ++i) {                 // dense overflow / subnormal / underflow edges
+        const double f = static_cast<double>(i) / 20000.0;
+        checkExp(709.0 + 0.782712893384 * f);
+        checkExp(-745.1332191019 + (745.1332191019 - 708.3964) * f);
+        checkExp(-708.3964185322641 + 1e-9 * (f - 0.5));
+    }
+    for (int i = 0; i <= 60000; ++i) {                 // log grid +-[1e-300, 0.35]
+        const double m = (std::min)(0.35, std::pow(10.0, -300.0 + 300.0 * static_cast<double>(i) / 60000.0));
+        checkExpm1(m);
+        checkExpm1(-m);
+        checkExp(m);
+        checkExp(-m);
+    }
+    std::printf("[portable exp] worst %.0f ULP at x = %.17g; expm1 worst %.0f ULP at x = %.17g\n",
+                worst_exp, at_exp, worst_expm1, at_expm1);
+    EXPECT_LE(worst_exp, 2.0);
+    EXPECT_LE(worst_expm1, 2.0);
+}
+
+TEST(BioMath, PortableExpIsMonotone) {
+    double prev_e = 0.0, prev_m = -1.0;
+    int bad_e = 0, bad_m = 0;
+    for (int i = 0; i <= 2000000; ++i) {               // [-100, 100] in 1e-4 steps
+        const double x = -100.0 + 1e-4 * static_cast<double>(i);
+        const double e = detail::portableExp(x);
+        const double m = detail::portableExpm1(x);
+        if (e < prev_e) ++bad_e;
+        if (m < prev_m) ++bad_m;
+        prev_e = e;
+        prev_m = m;
+    }
+    EXPECT_EQ(bad_e, 0);
+    EXPECT_EQ(bad_m, 0);
+    // Across every reduction boundary k ln2 +- ln2/2 (where k changes), step by single ULPs.
+    for (int k = -60; k <= 60; ++k) {
+        double x = (static_cast<double>(k) + 0.5) * 0.69314718055994530942;
+        for (int j = 0; j < 64; ++j) x = std::nextafter(x, -1e9);
+        double pe = detail::portableExp(x), pm = detail::portableExpm1(x);
+        for (int j = 0; j < 128; ++j) {
+            x = std::nextafter(x, 1e9);
+            const double e = detail::portableExp(x), m = detail::portableExpm1(x);
+            EXPECT_GE(e, pe) << "exp not monotone at x = " << x;
+            EXPECT_GE(m, pm) << "expm1 not monotone at x = " << x;
+            pe = e;
+            pm = m;
+        }
+    }
+}
+
+TEST(BioMath, RushLarsenFactorIsBitIdenticalAndZ2BernoulliFromExpm1) {
+    // Hoisted factor: rushLarsenApply(rushLarsenFactor()) reproduces rushLarsen() exactly.
+    const double taus[] = {1e-13, 0.0005, 0.5, 2.0, 5.0, 20.0, 300.0, 4000.0};
+    const double dts[] = {0.0125, 0.025, 0.05, 0.5};
+    BioRng rng(7u);
+    for (double tau : taus) {
+        for (double dt : dts) {
+            const double f = rushLarsenFactor(dt, tau);
+            for (int i = 0; i < 200; ++i) {
+                const double x = rng.nextUniform01(), xi = rng.nextUniform01();
+                EXPECT_EQ(rushLarsenApply(x, xi, f), rushLarsen(x, xi, dt, tau));
+            }
+        }
+    }
+    // |z| = 2 GHK / SG terms from expm1(2a) = em1 (em1 + 2) against a direct evaluation.
+    // Squaring em1 doubles its rounding error: with expm1 good to 1 ULP, B(2a) from
+    // em1 (em1 + 2) is within 4 ULP of the exact value and the direct 2a / expm1(2a) within 2,
+    // so the two evaluations differ by at most 6 ULP (about 1.3e-15 relative).
+    // The derivatives B' = (B - B^2) / x - B amplify the B rounding by up to 1 / |x| near the
+    // series switch at |x| = 1e-3; they only enter the Hines diagonal (tangent conductance),
+    // so a Jacobian-level tolerance applies to them.
+    double worst = 0.0, worst_d = 0.0;
+    for (int i = -40000; i <= 40000; ++i) {
+        const double u = 1e-4 * static_cast<double>(i) * (1.0 + 0.37 * rng.nextUniform01());
+        const double em1 = bioExpm1(std::abs(u));
+        const BernoulliPair a = bernoulliPairFromExpm1(2.0 * u, em1 * (em1 + 2.0));
+        const BernoulliPair b = bernoulliPair(2.0 * u);
+        worst = (std::max)({worst, ulpDistance(a.Bp, b.Bp), ulpDistance(a.Bm, b.Bm)});
+        worst_d = (std::max)({worst_d, std::abs(a.dBp - b.dBp) / (1.0 + std::abs(b.dBp)),
+                              std::abs(a.dBm - b.dBm) / (1.0 + std::abs(b.dBm))});
+        const BernoulliPair c = bernoulliPairFromExpm1(u, em1);   // |z| = 1: bit-identical
+        const BernoulliPair d = bernoulliPair(u);
+        EXPECT_EQ(c.Bp, d.Bp);
+        EXPECT_EQ(c.Bm, d.Bm);
+        EXPECT_EQ(c.dBp, d.dBp);
+        EXPECT_EQ(c.dBm, d.dBm);
+    }
+    std::printf("[bernoulli z=2] worst %.0f ULP from em1 (em1 + 2); tangent terms %.2e relative\n",
+                worst, worst_d);
+    EXPECT_LE(worst, 6.0);
+    EXPECT_LE(worst_d, 1e-12);
+}
+
 TEST(BioTypes, AlignedBufferAssignAndFillFromOwnElement) {
     AlignedBuffer<double> b;
     b.assign(4, 7.5);
@@ -3199,7 +3360,29 @@ TEST(Perf, Benchmark_64N_224S_752Syn) {
 #ifndef NDEBUG
     GTEST_SKIP() << "Debug build: timing assertions are skipped (unoptimised code).";
 #else
-    constexpr double kTarget_dt0p025_ms = 35.0, kTarget_dt0p05_ms = 20.0, kCiCeiling_ms = 250.0;
+    constexpr double kTarget_dt0p025_ms = 35.0, kTarget_dt0p05_ms = 20.0;
+    // Ceiling against catastrophic regressions, per architecture: 32-bit x86 passes doubles
+    // through the x87 stack and has 8 XMM registers, so the same code runs ~2x slower there.
+    // BIOCORE_PERF_CEILING_MS overrides it; 0 means report only (no assertion).
+#if defined(__i386__) || defined(_M_IX86)
+    const char* const kArch = "32-bit x86";
+    double ceiling_ms = 1000.0;
+#else
+    const char* const kArch = "64-bit";
+    double ceiling_ms = 250.0;
+#endif
+    const char* ceiling_source = "default";
+    if (const char* env = std::getenv("BIOCORE_PERF_CEILING_MS")) {
+        char* end = nullptr;
+        const double v = std::strtod(env, &end);
+        if (end != env && *end == '\0' && std::isfinite(v) && v >= 0.0) {
+            ceiling_ms = v;
+            ceiling_source = "BIOCORE_PERF_CEILING_MS";
+        } else {
+            std::printf("[perf] ignoring invalid BIOCORE_PERF_CEILING_MS='%s'\n", env);
+        }
+    }
+    const bool assert_ceiling = ceiling_ms > 0.0;
     std::size_t segs = 0, syns = 0;
     BenchActivity act_fine, act_coarse;
     const double t_fine = benchmarkMs(0.025, segs, syns, act_fine);
@@ -3214,12 +3397,21 @@ TEST(Perf, Benchmark_64N_224S_752Syn) {
     EXPECT_LT(act_fine.min_rrp_frac, 0.5);    // and their synapses release
     EXPECT_LT(act_coarse.min_rrp_frac, 0.5);
     std::printf("[perf] 64N/%zuS/%zuSyn, 50 ms simulated: dt 0.025 -> %.2f ms (%.2f us/step, target %.0f ms); "
-                "dt 0.05 -> %.2f ms (%.2f us/step, target %.0f ms); CI ceiling %.0f ms\n",
+                "dt 0.05 -> %.2f ms (%.2f us/step, target %.0f ms)\n",
                 segs, syns, t_fine, t_fine * 1000.0 / 2000.0, kTarget_dt0p025_ms,
-                t_coarse, t_coarse * 1000.0 / 1000.0, kTarget_dt0p05_ms, kCiCeiling_ms);
+                t_coarse, t_coarse * 1000.0 / 1000.0, kTarget_dt0p05_ms);
+    if (assert_ceiling) {
+        std::printf("[perf] ceiling %.0f ms (%s, %s), portable exp %s\n", ceiling_ms, kArch,
+                    ceiling_source, BIOCORE_PORTABLE_EXP ? "on" : "off");
+    } else {
+        std::printf("[perf] ceiling disabled (%s = 0): report only, %s\n", ceiling_source, kArch);
+    }
     RecordProperty("time_ms_dt0p025", std::to_string(t_fine));
     RecordProperty("time_ms_dt0p05", std::to_string(t_coarse));
-    EXPECT_LT(t_fine, kCiCeiling_ms);
-    EXPECT_LT(t_coarse, kCiCeiling_ms);
+    RecordProperty("ceiling_ms", std::to_string(ceiling_ms));
+    if (assert_ceiling) {
+        EXPECT_LT(t_fine, ceiling_ms);
+        EXPECT_LT(t_coarse, ceiling_ms);
+    }
 #endif
 }
