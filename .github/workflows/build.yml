@@ -71,6 +71,12 @@ jobs:
         run: |
           cmake --build ..\wxFortress-build --target wxFortress ut_BallPhysics ut_Fortress ut_BioCore run_tests -j
 
+      # BioCore timing benchmark (ut_BioCore Perf.*), kept out of run_tests. Default ceiling for
+      # 32-bit x86 Release builds: 1000 ms (guards against 32-bit performance regressions).
+      - name: BioCore benchmark (run_perf, i686 ceiling 1000 ms)
+        run: |
+          cmake --build ..\wxFortress-build --target run_perf
+
       - name: Stage release bundle
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
@@ -200,6 +206,12 @@ jobs:
       - name: Build wxFortress & tests
         run: |
           xvfb-run -a cmake --build ../wxFortress-build-linux --target wxFortress ut_BallPhysics ut_Fortress ut_BioCore run_tests -j
+
+      # BioCore timing benchmark (ut_BioCore Perf.*), kept out of run_tests. Default ceiling for
+      # 64-bit Release builds: 250 ms.
+      - name: BioCore benchmark (run_perf, x86-64 ceiling 250 ms)
+        run: |
+          cmake --build ../wxFortress-build-linux --target run_perf
 
       - name: Stage Linux release bundle
         run: |
