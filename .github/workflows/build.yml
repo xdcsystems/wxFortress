@@ -105,7 +105,7 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      - name: Static anti-pattern gate (src/)
+      - name: Static anti-pattern gate (src/, external/BioCore/, tests/ut_BioCore.cpp)
         run: |
           python3 - << 'PY'
           import re, sys
@@ -116,18 +116,41 @@ jobs:
               r'TerminateThread|SuspendThread|wxYield|wxClientDC|AddPendingEvent|_POSIX_VER)\b|'
               r'\.detach\s*\(|\bcatch\s*\(\s*\.\.\.\s*\)'
           )
+          # Additional BioCore rules: no C library PRNG, no threads, no packed hot structs, and no
+          # leaked local paths or AI attribution. Literals are split so this file never matches.
+          BIOCORE_BANNED = re.compile(
+              r'\b(s?' + r'rand|RAND' + r'_MAX)\b|std::' + r'thread|#\s*pragma\s+pack|'
+              r'C:\\' + r'temp|/m' + r'nt/|/tmp/' + r'vitaf|vitaf' + r'_ref|Co-' + r'Authored-By'
+          )
+          SRC_EXT = {".cpp", ".cc", ".c", ".h", ".hpp"}
+
+          def sources(root):
+              p = Path(root)
+              if p.is_file():
+                  return [p]
+              return [f for f in sorted(p.rglob("*")) if f.is_file()]
+
           hits = []
-          for p in sorted(Path("src").rglob("*")):
-              if p.suffix not in {".cpp", ".cc", ".c", ".h", ".hpp"}:
-                  continue
-              if "AudioFile" in p.parts:
-                  continue
-              for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                  s = line.strip()
-                  if s.startswith("//") or s.startswith("*"):
+          for root, biocore in (("src", False), ("external/BioCore", True), ("tests/ut_BioCore.cpp", True)):
+              for p in sources(root):
+                  if biocore:
+                      data = p.read_bytes()
+                      bad = next((i for i, b in enumerate(data) if b > 127), None)
+                      if bad is not None:
+                          hits.append(f"{p}: non-ASCII byte at offset {bad}")
+                  if p.suffix not in SRC_EXT:
                       continue
-                  if BANNED.search(line):
-                      hits.append(f"{p}:{idx}: {s}")
+                  if "AudioFile" in p.parts:
+                      continue
+                  for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                      s = line.strip()
+                      if biocore and BIOCORE_BANNED.search(line):
+                          hits.append(f"{p}:{idx}: {s}")
+                          continue
+                      if s.startswith("//") or s.startswith("*"):
+                          continue
+                      if BANNED.search(line):
+                          hits.append(f"{p}:{idx}: {s}")
           if hits:
               print("ANTI-PATTERN GATE FAILED:")
               print("\n".join(hits))

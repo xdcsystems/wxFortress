@@ -244,27 +244,30 @@ public:
     // Reallocate to n elements, keeping the common prefix and filling the rest.
     void resize(std::size_t n, const T& fill = T{}) {
         if (n == size_) return;
+        const T val = fill;  // `fill` may alias an element of this buffer
         T* fresh = allocate(n);
         const std::size_t keep = (std::min)(n, size_);
         if (keep != 0) std::memcpy(static_cast<void*>(fresh), data_, keep * sizeof(T));
-        for (std::size_t i = keep; i < n; ++i) fresh[i] = fill;
+        for (std::size_t i = keep; i < n; ++i) fresh[i] = val;
         release();
         data_ = fresh;
         size_ = n;
     }
 
     void assign(std::size_t n, const T& fill) {
+        const T val = fill;  // copy first: `fill` may alias an element released below
         if (n != size_) {
             T* fresh = allocate(n);
             release();
             data_ = fresh;
             size_ = n;
         }
-        for (std::size_t i = 0; i < n; ++i) data_[i] = fill;
+        for (std::size_t i = 0; i < n; ++i) data_[i] = val;
     }
 
     void fill(const T& value) noexcept {
-        for (std::size_t i = 0; i < size_; ++i) data_[i] = value;
+        const T val = value;  // `value` may alias an element being overwritten
+        for (std::size_t i = 0; i < size_; ++i) data_[i] = val;
     }
 
     void clear() noexcept { release(); }

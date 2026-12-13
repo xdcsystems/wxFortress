@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <string>
 #include <vector>
@@ -714,13 +715,16 @@ TEST(BioEngine, KernelsRunGroupedByType) {
     t.fast[MOD_AXON_NAV16] = &countingKernel;
     t.medium[MOD_KV11] = &countingKernel;
     e.setKernelTable(t);
+    // addModifier() starts every modifier from its mechanism default state.
+    double s1_init[4];
+    for (uint32_t i = 0; i < 4; ++i) s1_init[i] = e.modifiers().stateOf(i)[1];
     e.run(20);
     const ModifierPoolCSR& m = e.modifiers();
     ASSERT_EQ(m.count, 4u);
     EXPECT_EQ(m.typeEnd(MOD_KV11) - m.typeBegin(MOD_KV11), 2u);
     for (uint32_t i = 0; i < 4; ++i) {
         EXPECT_GE(m.stateOf(i)[2], 0.0);
-        EXPECT_EQ(m.stateOf(i)[1], m.type[i] == MOD_KV11 ? 21.0 : 20.0);
+        EXPECT_EQ(m.stateOf(i)[1] - s1_init[i], m.type[i] == MOD_KV11 ? 21.0 : 20.0);
         if (i > 0) {
             EXPECT_LE(m.type[i - 1], m.type[i]);
         }
@@ -999,7 +1003,15 @@ void runChunked(BioEngine& e, const std::vector<uint32_t>& somas, double from_ms
     uint64_t done = 0;
     while (done < total) {
         const uint64_t n = (std::min)(chunk, total - done);
-        e.run(n);
+        // Peaks are tracked after every fast step (no aliasing of 1 ms sampling on spikes);
+        // the remaining invariants are scanned once per chunk.
+        for (uint64_t k = 0; k < n; ++k) {
+            e.stepFast();
+            for (uint32_t s : somas) m.v_pre_max = (std::max)(m.v_pre_max, e.V(s));
+            for (std::size_t s = 0; s < e.segmentCount(); ++s) {
+                m.v_all_max = (std::max)(m.v_all_max, e.V(static_cast<uint32_t>(s)));
+            }
+        }
         done += n;
         const double t = from_ms + static_cast<double>(done) * c.dt_ms;
         scanInvariants(e, somas, t >= settle_ms, m);
@@ -1569,7 +1581,12 @@ TEST(Defects, D08_EveryFluxConservesPerSpecies) {
         {MOD_CAV31, 500.0, -50.0, 1e-4},         {MOD_PIEZO2, 100.0, -70.0, 1e-4},
         {MOD_PUMP_NAK, 1000.0, -70.0, 1e-4},     {MOD_PUMP_NAK_A3, 1000.0, -70.0, 1e-4},
         {MOD_PMCA, 2000.0, -70.0, 2e-3},         {MOD_NCX, 2000.0, -70.0, 2e-3},
-        {MOD_KCC2, 1000.0, -70.0, 1e-4}};
+        {MOD_KCC2, 1000.0, -70.0, 1e-4},
+        // Ionotropic receptors (unbound: ligand from the segment volume pool) and the GIRK
+        // coupling of the Gi/o receptors (gi_o_ghk_effect upstream: missing ECS update).
+        {MOD_NT_RECEPTOR_AMPA, 200.0, -40.0, 1e-4},    {MOD_NT_RECEPTOR_NMDA, 200.0, -20.0, 1e-4},
+        {MOD_NT_RECEPTOR_NMDA_2B, 200.0, -20.0, 1e-4}, {MOD_NT_RECEPTOR_GABAA, 200.0, -40.0, 1e-4},
+        {MOD_NT_RECEPTOR_D2, 50.0, -40.0, 1e-4},       {MOD_NT_RECEPTOR_5HT1A, 50.0, -40.0, 1e-4}};
     for (const Case& c : cases) {
         SCOPED_TRACE("mechanism " + std::to_string(static_cast<int>(c.type)));
         BioEngine e;
@@ -1577,6 +1594,10 @@ TEST(Defects, D08_EveryFluxConservesPerSpecies) {
         e.hot().intra(seg, ION_CA) = c.ca_mM;
         double* st = modState(e, c.type);
         if (c.type == MOD_PIEZO2) st[1] = 1.0;   // full indentation
+        if (c.type == MOD_NT_RECEPTOR_AMPA || c.type == MOD_NT_RECEPTOR_NMDA || c.type == MOD_NT_RECEPTOR_NMDA_2B) {
+            e.cold()[seg].neurotransmitter[NT_GLUTAMATE] = 1.0;
+        }
+        if (c.type == MOD_NT_RECEPTOR_GABAA) e.cold()[seg].neurotransmitter[NT_GABA] = 1.0;
         if (c.type != MOD_PIEZO2 && c.type != MOD_PUMP_NAK && c.type != MOD_PUMP_NAK_A3 && c.type != MOD_PMCA &&
             c.type != MOD_NCX && c.type != MOD_KCC2 && c.type != MOD_SK_CHANNEL && c.type != MOD_KIR_CHANNEL) {
             st[0] = 1.0;
@@ -1602,6 +1623,14 @@ TEST(Defects, D08_EveryFluxConservesPerSpecies) {
         // tolerance is relative to the sum of the absolute partial currents.)
         double abs_sum = 0.0;
         for (int i = 0; i < kIonCount; ++i) abs_sum += std::abs(partialCurrent_pA(e, seg, a, b, i, 0.025));
+        // GABA-A also carries an ohmic HCO3- component (0.2 g, E = -12 mV) that by design moves
+        // no tracked ion pool: the per-species conservation above is exact, and the remainder
+        // of the membrane current must be that HCO3- current (inward at -40 mV).
+        if (c.type == MOD_NT_RECEPTOR_GABAA) {
+            const double hco3_pA = e.hot().I_buffer[seg] - sumPartialCurrents_pA(e, seg, a, b, 0.025);
+            EXPECT_LT(hco3_pA, 0.0);
+            continue;
+        }
         EXPECT_NEAR(sumPartialCurrents_pA(e, seg, a, b, 0.025), e.hot().I_buffer[seg], 1e-7 * abs_sum);
     }
 }
@@ -2132,6 +2161,7 @@ TEST(Stage0Scenarios, G0_RestingSoma) {
 }
 
 // G1: Nav1.6 / Kv1.1 action potential: threshold, overshoot, repolarisation, refractoriness.
+constexpr double kSubthresholdPulse_pA = 50.0;
 TEST(Stage0Scenarios, G1_ActionPotential) {
     const ApRun r = runAp(0.025, 8.0);   // second 2 ms pulse right after the first one (refractory)
     const ApRun rec = runAp(0.025, 40.0);   // second pulse after recovery
@@ -2139,12 +2169,29 @@ TEST(Stage0Scenarios, G1_ActionPotential) {
                 r.t_spike, r.peak_mV, r.v_at_20ms, r.t_spike2, rec.t_spike2);
     EXPECT_GT(r.t_spike, 5.0);                 // after the stimulus onset
     EXPECT_LT(r.t_spike, 8.0);                 // within the 2 ms pulse + upstroke
-    EXPECT_GT(r.peak_mV, 0.0);                 // overshoot
+    EXPECT_GT(r.peak_mV, 20.0);                // realistic overshoot (> +20 mV) ...
+    EXPECT_LT(r.peak_mV, 80.0);                // ... below E_Na
     EXPECT_LT(r.v_at_20ms, -60.0);             // repolarised
     EXPECT_LT(r.t_spike2, 0.0);                // refractory: no second spike straight after
     EXPECT_GT(rec.t_spike2, 40.0);             // recovered: second spike at 40 ms
-    EXPECT_GT(extremum(rec.tr, true, 40.0).v_mV, 0.0);
+    EXPECT_GT(extremum(rec.tr, true, 40.0).v_mV, 20.0);
     EXPECT_LT(rec.tr.v.back(), -60.0);
+    // Subthreshold: a weak pulse depolarises passively and decays without a spike.
+    BioEngine e;
+    const uint32_t s = addExcitableSoma(e);
+    ASSERT_TRUE(e.finalize()) << e.lastError();
+    e.setKernelTable(makeStage1KernelTable());
+    e.addCurrentStimulus(s, kSubthresholdPulse_pA, 5.0, 2.0);
+    const double v0 = e.V(s);
+    Trace sub;
+    record(e, s, 2000, sub);   // 50 ms
+    const Extremum sp = extremum(sub, true, 0.0);
+    std::printf("[G1] subthreshold %.0f pA pulse: peak %.3f mV (+%.3f mV), final %.3f mV\n", kSubthresholdPulse_pA, sp.v_mV,
+                sp.v_mV - v0, sub.v.back());
+    EXPECT_GT(sp.v_mV - v0, 1.0);              // it did depolarise ...
+    EXPECT_LT(sp.v_mV, -50.0);                 // ... but stayed well below threshold
+    EXPECT_LT(crossingTime(sub, 0.0, true), 0.0);
+    EXPECT_NEAR(sub.v.back(), v0, 0.5);        // and decayed back to rest
 }
 
 // G2: AMPA + NMDA EPSP from a bouton (Cav2.1 microdomain) release; NMDA block from live Mg2+.
@@ -2278,6 +2325,15 @@ TEST(Convergence, G2_G3_PostsynapticPotentials_Dt0p05) {
         ASSERT_GT(onset_f, 0.0);
         ASSERT_GT(onset_c, 0.0);
         EXPECT_LT(std::abs(onset_f - onset_c), 0.05);
+        if (gaba) {
+            // The IPSP is small (~1.5 mV), so the absolute 0.5 mV bound is loose: require the
+            // amplitude to agree within 2 % and 0.02 mV, and the onset within 0.03 ms.
+            const double amp_f = fine.v_rest - pf.v_mV, amp_c = coarse.v_rest - pc.v_mV;
+            EXPECT_GT(amp_f, 0.5);
+            EXPECT_LT(std::abs(amp_f - amp_c), 0.02 * amp_f);
+            EXPECT_LT(std::abs(pf.v_mV - pc.v_mV), 0.02);
+            EXPECT_LT(std::abs(onset_f - onset_c), 0.03);
+        }
     }
 }
 
@@ -2365,20 +2421,30 @@ TEST(Conservation, ClosedSystemSpikesAndSynapticActivity) {
     ASSERT_TRUE(e.finalize()) << e.lastError();
     e.setKernelTable(makeStage1KernelTable());
     for (double t : {5.0, 60.0, 115.0, 170.0}) e.addCurrentStimulus(n.a_soma, 500.0, t, 2.0);
+    // B is also driven to spike (its EPSP alone is not guaranteed to reach threshold), so the
+    // GABAergic B -> A synapse releases and GABA-A moves Cl- in A.
+    for (double t : {30.0, 90.0, 145.0, 200.0}) e.addCurrentStimulus(n.b_soma, 800.0, t, 2.0);
     e.run(40);   // the Ca buffer initialises its bound pool at its first (medium-tier) call
     std::array<double, kIonCount> total0{};
     for (int i = 0; i < kIonCount; ++i) total0[static_cast<std::size_t>(i)] = totalWithBuffer(e, i);
     std::array<double, kIonCount> worst{};
     double v_peak = -1e9, min_rrp = 1.0, peak_cleft = 0.0, v_b_peak = -1e9, ca_peak = 0.0;
+    double v_b_soma_peak = -1e9, gaba_cleft_peak = 0.0, gabaa_open_peak = 0.0, min_rrp_gaba = 1.0;
+    const ModifierPoolCSR& mods = e.modifiers();
+    const uint32_t gabaa = mods.typeBegin(MOD_NT_RECEPTOR_GABAA);
     for (int chunk = 0; chunk < 400; ++chunk) {   // 250 ms in total
         for (int k = 0; k < 25; ++k) {
             e.stepFast();
             v_peak = (std::max)(v_peak, e.V(n.a_soma));
             v_b_peak = (std::max)(v_b_peak, e.V(n.b_dend));
+            v_b_soma_peak = (std::max)(v_b_soma_peak, e.V(n.b_soma));
             ca_peak = (std::max)(ca_peak, e.intra(n.a_soma, ION_CA));
             peak_cleft = (std::max)(peak_cleft, e.synapses().cleft_nt[0]);
+            gaba_cleft_peak = (std::max)(gaba_cleft_peak, e.synapses().cleft_nt[1]);
+            gabaa_open_peak = (std::max)(gabaa_open_peak, mods.stateOf(gabaa)[0]);
+            min_rrp = (std::min)(min_rrp, e.synapses().RRP[0] / e.synapses().RRP_max[0]);
+            min_rrp_gaba = (std::min)(min_rrp_gaba, e.synapses().RRP[1] / e.synapses().RRP_max[1]);
         }
-        min_rrp = (std::min)(min_rrp, e.synapses().RRP[0] / e.synapses().RRP_max[0]);
         for (int i = 0; i < kIonCount; ++i) {
             const double t0 = total0[static_cast<std::size_t>(i)];
             worst[static_cast<std::size_t>(i)] =
@@ -2388,6 +2454,8 @@ TEST(Conservation, ClosedSystemSpikesAndSynapticActivity) {
     ASSERT_FALSE(e.hasNonFinite());
     std::printf("[conservation] peak V_A %.1f mV, peak V_B(dend) %.1f mV, min RRP fraction %.3f, peak cleft %.3f mM, "
                 "peak Ca_i(A soma) %.3f uM\n", v_peak, v_b_peak, min_rrp, peak_cleft, ca_peak * kMmToUm);
+    std::printf("[conservation] GABA path: peak V_B(soma) %.1f mV, min RRP fraction %.3f, peak GABA cleft %.3f mM, "
+                "peak GABA-A open fraction %.3f\n", v_b_soma_peak, min_rrp_gaba, gaba_cleft_peak, gabaa_open_peak);
     std::printf("[conservation] worst relative error  Na %.2e  K %.2e  Ca %.2e  Cl %.2e  Mg %.2e  A %.2e  H %.2e\n",
                 worst[ION_NA], worst[ION_K], worst[ION_CA], worst[ION_CL], worst[ION_MG], worst[ION_A], worst[ION_H]);
     // Activity really happened.
@@ -2396,6 +2464,10 @@ TEST(Conservation, ClosedSystemSpikesAndSynapticActivity) {
     EXPECT_GT(peak_cleft, 0.01);
     EXPECT_GT(v_b_peak, -60.0);              // synaptic depolarisation of B
     EXPECT_GT(ca_peak, 1.5 * kRestIntraCa);  // Ca2+ entered through the channels / receptors
+    EXPECT_GT(v_b_soma_peak, 0.0);           // B spiked ...
+    EXPECT_LT(min_rrp_gaba, 0.5);            // ... released GABA ...
+    EXPECT_GT(gaba_cleft_peak, 0.01);
+    EXPECT_GT(gabaa_open_peak, 0.05);        // ... and GABA-A opened (Cl- flux in A)
     for (int i = 0; i < kIonCount; ++i) EXPECT_LT(worst[static_cast<std::size_t>(i)], 1e-9) << "ion " << i;
 }
 
@@ -2434,16 +2506,631 @@ TEST(Determinism, IdenticalRunsAreBitIdentical) {
 }
 
 // =============================================================================
+// Review fixes: modifier default state, Bernoulli at |u|, AlignedBuffer aliasing
+// =============================================================================
+TEST(BioEngine, AddModifierStartsFromMechanismDefaults) {
+    BioEngine e;
+    const uint32_t s = e.addSegment(e.addNeuron(), somaSpec());
+    e.addModifier(s, MOD_KV7_MCURRENT, 1.0);           // no explicit state at all
+    e.addModifier(s, MOD_CA_L_TYPE, 1.0, {0.25});      // explicit slot 0 only
+    ASSERT_TRUE(e.finalize()) << e.lastError();
+    const ModifierPoolCSR& m = e.modifiers();
+    const double* kv7 = m.stateOf(m.typeBegin(MOD_KV7_MCURRENT));
+    const double* cal = m.stateOf(m.typeBegin(MOD_CA_L_TYPE));
+    EXPECT_EQ(kv7[Mech::KV7_STATE_PIP2], 1.0);         // defect #5 default without caller help
+    EXPECT_EQ(cal[0], 0.25);                           // the supplied slot overrides
+    EXPECT_EQ(cal[Mech::CAL_STATE_HCDI], 1.0);         // the other slots keep the defaults (#6)
+    double ref[kMaxStateVars];
+    initModifierState(MOD_CA_L_TYPE, ref);
+    for (int k = 1; k < kMaxStateVars; ++k) EXPECT_EQ(cal[k], ref[k]) << "slot " << k;
+}
+
+TEST(BioMath, BernoulliPairIsAccurateForNegativeArguments) {
+    for (double u : {-60.0, -20.0, -5.0, -1.0, -0.3, -1e-2, -1e-5, 0.0, 1e-5, 1e-2, 0.3, 1.0, 5.0, 20.0, 60.0}) {
+        SCOPED_TRACE(u);
+        const BernoulliPair b = bernoulliPair(u);
+        EXPECT_NEAR(b.Bp, bernoulli(u), 4e-16 * (std::max)(1.0, std::abs(bernoulli(u))));
+        EXPECT_NEAR(b.Bm, bernoulli(-u), 4e-16 * (std::max)(1.0, std::abs(bernoulli(-u))));
+        // The small side must keep full relative accuracy (no cancellation against |u|).
+        const double small = u >= 0.0 ? b.Bp : b.Bm;
+        const double small_ref = bernoulli(std::abs(u));
+        EXPECT_NEAR(small, small_ref, 1e-15 * small_ref);
+        EXPECT_NEAR(b.dBp, bernoulliDeriv(u), 1e-11);
+        EXPECT_NEAR(b.dBm, bernoulliDeriv(-u), 1e-11);
+        EXPECT_NEAR(bernoulliDerivFromValue(u, bernoulli(u)), bernoulliDeriv(u), 1e-11);
+    }
+    // Deep negative argument: B'(-40) = -1 + 41 e^-40; the naive (B - B^2)/x - B form cancels
+    // catastrophically here (B ~ 40), the reflected one stays exact.
+    EXPECT_NEAR(bernoulliDerivFromValue(-40.0, bernoulli(-40.0)), bernoulliDeriv(-40.0), 1e-15);
+    EXPECT_NEAR(bernoulliDerivFromValue(-40.0, bernoulli(-40.0)), -bernoulliDeriv(40.0) - 1.0, 1e-15);
+}
+
+TEST(BioTypes, AlignedBufferAssignAndFillFromOwnElement) {
+    AlignedBuffer<double> b;
+    b.assign(4, 7.5);
+    b.assign(64, b.data()[0]);   // the value aliases an element that assign() releases
+    ASSERT_EQ(b.size(), 64u);
+    for (std::size_t i = 0; i < b.size(); ++i) EXPECT_EQ(b.data()[i], 7.5);
+    b.data()[3] = -2.0;
+    b.fill(b.data()[3]);         // the value aliases an element being overwritten
+    for (std::size_t i = 0; i < b.size(); ++i) EXPECT_EQ(b.data()[i], -2.0);
+    b.data()[0] = 3.0;
+    b.resize(128, b.data()[0]);  // resize() also copies the fill value before releasing
+    for (std::size_t i = 64; i < b.size(); ++i) EXPECT_EQ(b.data()[i], 3.0);
+}
+
+// =============================================================================
+// BionCodec: round trip on a real network and one negative test per status code
+// =============================================================================
+namespace {
+
+struct BlueprintNet {
+    std::vector<BuiltCell> cells;
+};
+
+// Four blueprint cells (all compartments) with glutamatergic and GABAergic synapses.
+BlueprintNet buildBlueprintNet(BioEngine& e) {
+    BlueprintNet n;
+    const CellType types[] = {CellType::Pyramidal_L2_3, CellType::Basket_PV, CellType::MSN_D1,
+                              CellType::Thalamocortical};
+    for (int i = 0; i < 4; ++i) {
+        BlueprintPlacement p;
+        p.origin = Vec3{40.0 * i, 0.0, 0.0};
+        n.cells.push_back(buildCell(e, types[i], p));
+    }
+    for (int i = 0; i < 4; ++i) {
+        SynapseSpec sp;
+        sp.pre_seg = n.cells[static_cast<std::size_t>(i)].bouton;
+        sp.post_seg = n.cells[static_cast<std::size_t>((i + 1) % 4)].dendrite;
+        sp.delay_ms = 1.0 + 0.25 * i;
+        sp.weight = 0.5 + 0.25 * i;
+        sp.nt = (i == 1) ? NT_GABA : NT_GLUTAMATE;
+        const uint32_t s = e.addSynapse(sp);
+        if (sp.nt == NT_GABA) {
+            addMech(e, sp.post_seg, MOD_NT_RECEPTOR_GABAA, Defaults::kGabaaPerSynapse, s);
+        } else {
+            addMech(e, sp.post_seg, MOD_NT_RECEPTOR_AMPA, Defaults::kAmpaPerSynapse, s);
+            addMech(e, sp.post_seg, MOD_NT_RECEPTOR_NMDA, Defaults::kNmdaPerSynapse, s);
+        }
+    }
+    return n;
+}
+
+Bion::ModifierRecord modRecord(const ModifierPoolCSR& m, uint32_t j) {
+    Bion::ModifierRecord r;
+    r.type = m.type[j];
+    r.density = m.density[j];
+    for (int k = 0; k < kMaxStateVars; ++k) r.state[static_cast<std::size_t>(k)] = m.stateOf(j)[k];
+    r.active_vars = static_cast<uint8_t>(kMaxStateVars);
+    r.flags = static_cast<uint8_t>(j & 0x3u);
+    return r;
+}
+
+// Exports the live state of an engine built from blueprint cells as a .bion document.
+Bion::BionDocument docFromEngine(const BioEngine& e, const BlueprintNet& net) {
+    Bion::BionDocument d;
+    d.mode = 1;
+    d.diffusion_type = 2;
+    d.grid_dim[0] = 8;
+    d.grid_dim[1] = 4;
+    d.grid_dim[2] = 2;
+    d.voxel_size = 12.5f;
+    d.timestamp = 0x0102030405060708ull;
+    const ModifierPoolCSR& m = e.modifiers();
+    std::vector<std::vector<uint32_t>> adj(e.segmentCount());
+    auto link = [&](uint32_t a, uint32_t b) {
+        if (a == kInvalidIndex || b == kInvalidIndex) return;
+        Bion::IntraConnectionRecord c;
+        c.segment_a = a;
+        c.segment_b = b;
+        c.is_intracellular = 1;
+        d.connections.push_back(c);
+        adj[a].push_back(b);
+        adj[b].push_back(a);
+    };
+    for (const BuiltCell& c : net.cells) {
+        link(c.soma, c.dendrite);
+        link(c.soma, c.ais);
+        link(c.ais, c.bouton);
+        Bion::NeuronRecord nr;
+        nr.id = c.neuron;
+        nr.segment_start = (std::min)({c.soma, c.dendrite, c.ais, c.bouton});
+        nr.segment_count = 4;
+        nr.soma_index = c.soma;
+        nr.threshold = -52.5f;
+        nr.type = static_cast<uint8_t>(c.neuron);
+        d.neurons.push_back(nr);
+    }
+    for (std::size_t s = 0; s < e.segmentCount(); ++s) {
+        const SegmentCold& c = e.cold()[s];
+        const uint32_t seg = static_cast<uint32_t>(s);
+        Bion::SegmentRecord r;
+        r.id = seg;
+        r.neuron_id = c.neuron_id;
+        r.position[0] = static_cast<float>(c.position.x);
+        r.position[1] = static_cast<float>(c.position.y);
+        r.position[2] = static_cast<float>(c.position.z);
+        r.direction[0] = static_cast<float>(c.direction.x);
+        r.direction[1] = static_cast<float>(c.direction.y);
+        r.direction[2] = static_cast<float>(c.direction.z);
+        r.length = static_cast<float>(c.length);
+        r.radius = static_cast<float>(c.radius);
+        r.V_m = e.V(seg);
+        for (int i = 0; i < kIonCount; ++i) {
+            r.intra_ions[static_cast<std::size_t>(i)] = e.intra(seg, i);
+            r.extra_ions[static_cast<std::size_t>(i)] = e.extra(seg, i);
+        }
+        for (int i = 0; i < kNtCount; ++i) {
+            r.intra_nt[static_cast<std::size_t>(i)] = static_cast<float>(c.intra_nt[static_cast<std::size_t>(i)]);
+            r.neurotransmitter[static_cast<std::size_t>(i)] =
+                static_cast<float>(c.neurotransmitter[static_cast<std::size_t>(i)]);
+        }
+        for (uint32_t k = e.hot().mod_begin[s]; k < e.hot().mod_end[s]; ++k) {
+            const uint32_t j = m.seg_index[k];
+            if (m.synapse[j] == kInvalidIndex) r.modifiers.push_back(modRecord(m, j));
+        }
+        r.segment_type = c.segment_type;
+        r.ATP_level = static_cast<float>(c.ATP_level);
+        r.temperature = static_cast<float>(c.temperature);
+        r.I_buffer = 0.125 * static_cast<double>(s);
+        r.transcription_signal = static_cast<float>(c.transcription_signal);
+        r.intra_connection_ids = adj[s];
+        r.ER_Ca2 = static_cast<float>(c.ER_Ca2);
+        d.segments.push_back(r);
+    }
+    const SynapseHotCSR& sy = e.synapses();
+    for (std::size_t i = 0; i < sy.count; ++i) {
+        Bion::SynapseRecord r;
+        r.id = static_cast<uint32_t>(i);
+        r.pre_segment = sy.pre_seg[i];
+        r.post_segment = sy.post_seg[i];
+        r.type = sy.type[i];
+        r.weight = static_cast<float>(sy.weight[i]);
+        r.delay = static_cast<float>(sy.delay_ms[i]);
+        r.pre_area = 0.5f;
+        r.post_area = 0.75f;
+        for (uint32_t j = 0; j < m.count; ++j) {
+            if (m.synapse[j] == i) r.post_receptors.push_back(modRecord(m, j));
+        }
+        r.release_probability = 0.3f;
+        r.release_amount = 1.0f;
+        r.cleft_neurotransmitter[static_cast<std::size_t>(sy.nt[i])] = static_cast<float>(sy.cleft_nt[i]);
+        r.tau_clearance = static_cast<float>(sy.tau_clearance[i]);
+        r.refractory = static_cast<uint8_t>(i & 1u);
+        r.RRP = static_cast<float>(sy.RRP[i]);
+        r.RRP_max = static_cast<float>(sy.RRP_max[i]);
+        r.RRP_recovery = static_cast<float>(sy.RRP_recovery[i]);
+        r.bouton_Ca = static_cast<float>(sy.bouton_Ca[i]);
+        r.spine_Ca = static_cast<float>(sy.spine_Ca[i]);
+        d.synapses.push_back(r);
+    }
+    return d;
+}
+
+void expectSameModifiers(const std::vector<Bion::ModifierRecord>& a, const std::vector<Bion::ModifierRecord>& b) {
+    ASSERT_EQ(a.size(), b.size());
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        EXPECT_EQ(a[i].type, b[i].type);
+        EXPECT_EQ(a[i].density, b[i].density);
+        EXPECT_EQ(a[i].state, b[i].state);
+        EXPECT_EQ(a[i].active_vars, b[i].active_vars);
+        EXPECT_EQ(a[i].flags, b[i].flags);
+    }
+}
+
+void expectSameDocument(const Bion::BionDocument& a, const Bion::BionDocument& b) {
+    EXPECT_EQ(a.mode, b.mode);
+    EXPECT_EQ(a.diffusion_type, b.diffusion_type);
+    for (int i = 0; i < 3; ++i) EXPECT_EQ(a.grid_dim[i], b.grid_dim[i]);
+    EXPECT_EQ(a.voxel_size, b.voxel_size);
+    EXPECT_EQ(a.timestamp, b.timestamp);
+    ASSERT_EQ(a.neurons.size(), b.neurons.size());
+    for (std::size_t i = 0; i < a.neurons.size(); ++i) {
+        EXPECT_EQ(a.neurons[i].id, b.neurons[i].id);
+        EXPECT_EQ(a.neurons[i].segment_start, b.neurons[i].segment_start);
+        EXPECT_EQ(a.neurons[i].segment_count, b.neurons[i].segment_count);
+        EXPECT_EQ(a.neurons[i].soma_index, b.neurons[i].soma_index);
+        EXPECT_EQ(a.neurons[i].threshold, b.neurons[i].threshold);
+        EXPECT_EQ(a.neurons[i].type, b.neurons[i].type);
+    }
+    ASSERT_EQ(a.segments.size(), b.segments.size());
+    for (std::size_t i = 0; i < a.segments.size(); ++i) {
+        SCOPED_TRACE("segment " + std::to_string(i));
+        const Bion::SegmentRecord& x = a.segments[i];
+        const Bion::SegmentRecord& y = b.segments[i];
+        EXPECT_EQ(x.id, y.id);
+        EXPECT_EQ(x.neuron_id, y.neuron_id);
+        for (int k = 0; k < 3; ++k) {
+            EXPECT_EQ(x.position[k], y.position[k]);
+            EXPECT_EQ(x.direction[k], y.direction[k]);
+        }
+        EXPECT_EQ(x.length, y.length);
+        EXPECT_EQ(x.radius, y.radius);
+        EXPECT_EQ(x.V_m, y.V_m);
+        EXPECT_EQ(x.intra_ions, y.intra_ions);
+        EXPECT_EQ(x.extra_ions, y.extra_ions);
+        EXPECT_EQ(x.intra_nt, y.intra_nt);
+        EXPECT_EQ(x.neurotransmitter, y.neurotransmitter);
+        expectSameModifiers(x.modifiers, y.modifiers);
+        EXPECT_EQ(x.segment_type, y.segment_type);
+        EXPECT_EQ(x.ATP_level, y.ATP_level);
+        EXPECT_EQ(x.temperature, y.temperature);
+        EXPECT_EQ(x.I_buffer, y.I_buffer);
+        EXPECT_EQ(x.transcription_signal, y.transcription_signal);
+        EXPECT_EQ(x.intra_connection_ids, y.intra_connection_ids);
+        EXPECT_EQ(x.ER_Ca2, y.ER_Ca2);
+    }
+    ASSERT_EQ(a.connections.size(), b.connections.size());
+    for (std::size_t i = 0; i < a.connections.size(); ++i) {
+        EXPECT_EQ(a.connections[i].segment_a, b.connections[i].segment_a);
+        EXPECT_EQ(a.connections[i].segment_b, b.connections[i].segment_b);
+        EXPECT_EQ(a.connections[i].is_intracellular, b.connections[i].is_intracellular);
+    }
+    ASSERT_EQ(a.synapses.size(), b.synapses.size());
+    for (std::size_t i = 0; i < a.synapses.size(); ++i) {
+        SCOPED_TRACE("synapse " + std::to_string(i));
+        const Bion::SynapseRecord& x = a.synapses[i];
+        const Bion::SynapseRecord& y = b.synapses[i];
+        EXPECT_EQ(x.id, y.id);
+        EXPECT_EQ(x.pre_segment, y.pre_segment);
+        EXPECT_EQ(x.post_segment, y.post_segment);
+        EXPECT_EQ(x.type, y.type);
+        EXPECT_EQ(x.weight, y.weight);
+        EXPECT_EQ(x.delay, y.delay);
+        EXPECT_EQ(x.pre_area, y.pre_area);
+        EXPECT_EQ(x.post_area, y.post_area);
+        expectSameModifiers(x.pre_autoreceptors, y.pre_autoreceptors);
+        expectSameModifiers(x.post_receptors, y.post_receptors);
+        EXPECT_EQ(x.release_probability, y.release_probability);
+        EXPECT_EQ(x.release_amount, y.release_amount);
+        EXPECT_EQ(x.cleft_neurotransmitter, y.cleft_neurotransmitter);
+        EXPECT_EQ(x.tau_clearance, y.tau_clearance);
+        EXPECT_EQ(x.refractory, y.refractory);
+        EXPECT_EQ(x.RRP, y.RRP);
+        EXPECT_EQ(x.RRP_max, y.RRP_max);
+        EXPECT_EQ(x.RRP_recovery, y.RRP_recovery);
+        EXPECT_EQ(x.bouton_Ca, y.bouton_Ca);
+        EXPECT_EQ(x.spine_Ca, y.spine_Ca);
+    }
+}
+
+// A valid document taken from a real network after 20 ms of activity.
+Bion::BionDocument realDocument() {
+    BioEngine e;
+    const BlueprintNet net = buildBlueprintNet(e);
+    EXPECT_TRUE(e.finalize()) << e.lastError();
+    e.setKernelTable(makeStage1KernelTable());
+    e.addCurrentStimulus(net.cells[0].soma, 1000.0, 2.0, 3.0);
+    e.run(800);
+    return docFromEngine(e, net);
+}
+
+std::vector<uint8_t> encodeOk(const Bion::BionDocument& d) {
+    std::vector<uint8_t> out;
+    EXPECT_EQ(Bion::encode(d, out), Bion::Status::Ok);
+    return out;
+}
+
+// Byte offsets of the records of an encoded v14 image.
+struct Layout {
+    std::size_t neuron = 0, segment = 0, intra = 0, synapse = 0;
+};
+Layout layoutOf(const Bion::BionDocument& d) {
+    Layout l;
+    l.neuron = static_cast<std::size_t>(Bion::kHeaderSize);
+    l.segment = l.neuron + d.neurons.size() * static_cast<std::size_t>(Bion::kNeuronSize);
+    l.intra = l.segment + d.segments.size() * static_cast<std::size_t>(Bion::kSegmentSize);
+    l.synapse = l.intra + d.connections.size() * static_cast<std::size_t>(Bion::kIntraConnectionSize);
+    return l;
+}
+
+Bion::Status decodeBytes(const std::vector<uint8_t>& b) {
+    Bion::BionDocument out;
+    const Bion::Status s = Bion::decode(b.data(), b.size(), out);
+    if (s != Bion::Status::Ok) {
+        EXPECT_TRUE(out.segments.empty() && out.neurons.empty() && out.synapses.empty());
+    }
+    return s;
+}
+
+} // namespace
+
+TEST(BionCodec, RoundTripRealNetworkIsExact) {
+    const Bion::BionDocument d = realDocument();
+    ASSERT_EQ(d.segments.size(), 16u);
+    ASSERT_EQ(d.synapses.size(), 4u);
+    ASSERT_EQ(d.connections.size(), 12u);
+    EXPECT_EQ(Bion::validate(d), Bion::Status::Ok);
+    const std::vector<uint8_t> bytes = encodeOk(d);
+    EXPECT_EQ(bytes.size(), layoutOf(d).synapse + 4u * static_cast<std::size_t>(Bion::kSynapseSize));
+    Bion::BionDocument back;
+    ASSERT_EQ(Bion::decode(bytes.data(), bytes.size(), back), Bion::Status::Ok);
+    EXPECT_EQ(back.version, Bion::kVersion);
+    expectSameDocument(d, back);
+    // Intra-connection ids survive (they used to be dropped on encode).
+    std::size_t ids = 0;
+    for (const Bion::SegmentRecord& s : back.segments) ids += s.intra_connection_ids.size();
+    EXPECT_EQ(ids, 2u * d.connections.size());
+    // Re-encoding the decoded document reproduces the image byte for byte.
+    EXPECT_EQ(encodeOk(back), bytes);
+}
+
+TEST(BionCodec, DecodeRejectsEveryMalformedImage) {
+    const Bion::BionDocument d = realDocument();
+    const std::vector<uint8_t> good = encodeOk(d);
+    const Layout L = layoutOf(d);
+    const uint32_t nseg = static_cast<uint32_t>(d.segments.size());
+    ASSERT_EQ(decodeBytes(good), Bion::Status::Ok);
+    auto with = [&](auto mutate) {
+        std::vector<uint8_t> b = good;
+        mutate(b);
+        return decodeBytes(b);
+    };
+    using S = Bion::Status;
+    namespace H = Bion::HeaderOff;
+    // 1. TooSmall
+    {
+        Bion::BionDocument out;
+        EXPECT_EQ(Bion::decode(good.data(), static_cast<std::size_t>(Bion::kHeaderSize) - 1u, out), S::TooSmall);
+        EXPECT_EQ(Bion::decode(nullptr, good.size(), out), S::TooSmall);
+    }
+    // 2. TooLarge: the header claims more than the 256 MiB cap.
+    EXPECT_EQ(with([](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + H::num_segments, 0x00200000u); }), S::TooLarge);
+    EXPECT_EQ(with([](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + H::num_synapses, 0xFFFFFFFFu); }), S::TooLarge);
+    // 3. BadMagic
+    EXPECT_EQ(with([](std::vector<uint8_t>& b) { b[H::magic] ^= 0xFFu; }), S::BadMagic);
+    // 4. BadVersion
+    EXPECT_EQ(with([](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + H::version, Bion::kVersionMin - 1u); }), S::BadVersion);
+    EXPECT_EQ(with([](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + H::version, Bion::kVersion + 1u); }), S::BadVersion);
+    // 5. ZeroSegments
+    EXPECT_EQ(with([](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + H::num_segments, 0u); }), S::ZeroSegments);
+    // 6. BadRecordSize
+    EXPECT_EQ(with([](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + H::file_sz_modifier, 87u); }), S::BadRecordSize);
+    EXPECT_EQ(with([](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + H::file_sz_segment, 100u); }), S::BadRecordSize);
+    // 7. Truncated
+    {
+        std::vector<uint8_t> b(good.begin(), good.end() - 1);
+        EXPECT_EQ(decodeBytes(b), S::Truncated);
+    }
+    // 8. BadConnection: connection record, segment id list and its count.
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + L.intra + Bion::IntraOff::segment_b, nseg); }),
+              S::BadConnection);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  Bion::writeU32LE(b.data() + L.segment + Bion::SegmentOff::intra_connection_ids, nseg);
+              }), S::BadConnection);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  b[L.segment + Bion::SegmentOff::intra_connection_count] = static_cast<uint8_t>(Bion::kMaxIntraPerSegment + 1);
+              }), S::BadConnection);
+    // 9. BadSynapse
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + L.synapse + Bion::SynapseOff::pre_segment, nseg); }),
+              S::BadSynapse);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) { b[L.synapse + Bion::SynapseOff::type] = static_cast<uint8_t>(kSynapseTypeCount); }),
+              S::BadSynapse);
+    // 10. BadNeuron: soma outside the neuron's own range, and a range past the segment table.
+    const uint32_t start0 = d.neurons[0].segment_start, count0 = d.neurons[0].segment_count;
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + L.neuron + Bion::NeuronOff::soma_index, start0 + count0); }),
+              S::BadNeuron);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + L.neuron + Bion::NeuronOff::soma_index, nseg + 5u); }),
+              S::BadNeuron);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) { Bion::writeU32LE(b.data() + L.neuron + Bion::NeuronOff::segment_count, nseg + 1u); }),
+              S::BadNeuron);
+    // 11. BadModifierCount: active_vars > 8, too many modifiers / receptors.
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  b[L.segment + Bion::SegmentOff::modifiers + Bion::ModifierOff::active_vars] = static_cast<uint8_t>(kMaxStateVars + 1);
+              }), S::BadModifierCount);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  b[L.segment + Bion::SegmentOff::modifier_count] = static_cast<uint8_t>(Bion::kMaxModifiersPerSegment + 1);
+              }), S::BadModifierCount);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  b[L.synapse + Bion::SynapseOff::post_receptor_count] = static_cast<uint8_t>(Bion::kMaxPostReceptors + 1);
+              }), S::BadModifierCount);
+    // 12. NonFinite: segment double, modifier density, synapse float, neuron threshold.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) { Bion::writeF64LE(b.data() + L.segment + Bion::SegmentOff::V_m, nan); }), S::NonFinite);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  Bion::writeF64LE(b.data() + L.segment + Bion::SegmentOff::modifiers + Bion::ModifierOff::density,
+                                   std::numeric_limits<double>::infinity());
+              }), S::NonFinite);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  Bion::writeF32LE(b.data() + L.synapse + Bion::SynapseOff::weight, std::numeric_limits<float>::infinity());
+              }), S::NonFinite);
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  Bion::writeF32LE(b.data() + L.neuron + Bion::NeuronOff::threshold, std::numeric_limits<float>::quiet_NaN());
+              }), S::NonFinite);
+    // 13. BadModifierType
+    EXPECT_EQ(with([&](std::vector<uint8_t>& b) {
+                  b[L.segment + Bion::SegmentOff::modifiers + Bion::ModifierOff::type] = static_cast<uint8_t>(kModTypeCount);
+              }), S::BadModifierType);
+    // Every status has a name.
+    for (int v = 0; v >= -13; --v) EXPECT_STRNE(Bion::statusName(static_cast<S>(v)), "Unknown") << v;
+}
+
+TEST(BionCodec, EncodeRejectsInvalidDocumentsInsteadOfTruncating) {
+    const Bion::BionDocument good = realDocument();
+    using S = Bion::Status;
+    auto enc = [](const Bion::BionDocument& d) {
+        std::vector<uint8_t> out(3, 0xAAu);
+        const S s = Bion::encode(d, out);
+        if (s != S::Ok) {
+            EXPECT_TRUE(out.empty());
+        }
+        return s;
+    };
+    auto with = [&](auto mutate) {
+        Bion::BionDocument d = good;
+        mutate(d);
+        EXPECT_EQ(Bion::validate(d), enc(d));
+        return enc(d);
+    };
+    EXPECT_EQ(enc(good), S::Ok);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.segments.clear(); d.neurons.clear(); d.connections.clear(); d.synapses.clear(); }),
+              S::ZeroSegments);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.segments[3].V_m = std::numeric_limits<double>::infinity(); }), S::NonFinite);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.segments[3].position[1] = std::numeric_limits<float>::quiet_NaN(); }), S::NonFinite);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.segments[0].modifiers[0].state[2] = std::numeric_limits<double>::quiet_NaN(); }),
+              S::NonFinite);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.synapses[0].delay = std::numeric_limits<float>::infinity(); }), S::NonFinite);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.voxel_size = std::numeric_limits<float>::quiet_NaN(); }), S::NonFinite);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.segments[0].modifiers[0].type = static_cast<uint8_t>(kModTypeCount); }),
+              S::BadModifierType);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.segments[0].modifiers[0].active_vars = static_cast<uint8_t>(kMaxStateVars + 1); }),
+              S::BadModifierCount);
+    EXPECT_EQ(with([](Bion::BionDocument& d) {
+                  d.segments[0].modifiers.resize(static_cast<std::size_t>(Bion::kMaxModifiersPerSegment) + 1u);
+              }), S::BadModifierCount);
+    EXPECT_EQ(with([](Bion::BionDocument& d) {
+                  d.synapses[0].post_receptors.resize(static_cast<std::size_t>(Bion::kMaxPostReceptors) + 1u);
+              }), S::BadModifierCount);
+    EXPECT_EQ(with([](Bion::BionDocument& d) {
+                  d.synapses[0].pre_autoreceptors.resize(static_cast<std::size_t>(Bion::kMaxPreAutoreceptors) + 1u);
+              }), S::BadModifierCount);
+    EXPECT_EQ(with([](Bion::BionDocument& d) {
+                  d.segments[0].intra_connection_ids.assign(static_cast<std::size_t>(Bion::kMaxIntraPerSegment) + 1u, 1u);
+              }), S::BadConnection);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.segments[0].intra_connection_ids[0] = static_cast<uint32_t>(d.segments.size()); }),
+              S::BadConnection);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.connections[0].segment_a = static_cast<uint32_t>(d.segments.size()); }),
+              S::BadConnection);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.neurons[1].soma_index = d.neurons[0].segment_start; }), S::BadNeuron);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.neurons[1].segment_count = 1000u; }), S::BadNeuron);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.synapses[0].post_segment = static_cast<uint32_t>(d.segments.size()); }),
+              S::BadSynapse);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.synapses[0].type = static_cast<uint8_t>(kSynapseTypeCount); }), S::BadSynapse);
+    EXPECT_EQ(with([](Bion::BionDocument& d) { d.version = Bion::kVersionMin - 1u; }), S::BadVersion);
+}
+
+// =============================================================================
+// BioBlueprints: the 11 cleaned cell templates
+// =============================================================================
+namespace {
+
+int countType(const BioEngine& e, uint32_t seg, uint8_t type) {
+    const ModifierPoolCSR& m = e.modifiers();
+    int n = 0;
+    for (uint32_t k = e.hot().mod_begin[seg]; k < e.hot().mod_end[seg]; ++k) n += (m.type[m.seg_index[k]] == type) ? 1 : 0;
+    return n;
+}
+
+double densityOf(const BioEngine& e, uint32_t seg, uint8_t type) {
+    const ModifierPoolCSR& m = e.modifiers();
+    for (uint32_t k = e.hot().mod_begin[seg]; k < e.hot().mod_end[seg]; ++k) {
+        if (m.type[m.seg_index[k]] == type) return m.density[m.seg_index[k]];
+    }
+    return 0.0;
+}
+
+bool isNavType(uint8_t t) { return t == MOD_AXON_NAV16 || t == MOD_AXON_NAV12 || t == MOD_NAV11; }
+
+} // namespace
+
+TEST(Blueprints, AllElevenTypesStructureAndBugFixes) {
+    for (int ti = 0; ti < kCellTypeCount; ++ti) {
+        const CellType type = static_cast<CellType>(ti);
+        SCOPED_TRACE(cellTypeName(type));
+        BioEngine e;
+        const BuiltCell c = buildCell(e, type, BlueprintPlacement{});
+        ASSERT_NE(c.soma, kInvalidIndex);
+        ASSERT_NE(c.dendrite, kInvalidIndex);
+        ASSERT_NE(c.ais, kInvalidIndex);
+        ASSERT_NE(c.bouton, kInvalidIndex);
+        ASSERT_TRUE(e.finalize()) << e.lastError();
+        ASSERT_EQ(e.segmentCount(), 4u);
+        const ModifierPoolCSR& m = e.modifiers();
+        for (uint32_t seg : {c.soma, c.dendrite, c.ais, c.bouton}) {
+            SCOPED_TRACE("segment " + std::to_string(seg));
+            std::set<uint8_t> seen;
+            for (uint32_t k = e.hot().mod_begin[seg]; k < e.hot().mod_end[seg]; ++k) {
+                const uint32_t j = m.seg_index[k];
+                EXPECT_TRUE(seen.insert(m.type[j]).second) << "duplicate type " << static_cast<int>(m.type[j]);  // bug #3
+                EXPECT_TRUE(std::isfinite(m.density[j]));
+                EXPECT_GT(m.density[j], 0.0) << "dead modifier, type " << static_cast<int>(m.type[j]);
+            }
+            // Bug #1: exactly one homeostasis block, CA_LEAK at the single calibrated density.
+            EXPECT_EQ(countType(e, seg, MOD_CA_LEAK), 1);
+            EXPECT_EQ(densityOf(e, seg, MOD_CA_LEAK), Defaults::kCaLeakDensity);
+            for (uint8_t h : {MOD_PUMP_NAK, MOD_K2P_LEAK, MOD_PMCA, MOD_NCX, MOD_KCC2, MOD_IONOTROPIC_CL, MOD_CA_BUFFER,
+                              MOD_NB_SOMA_ATP}) {
+                EXPECT_EQ(countType(e, seg, h), 1) << "homeostasis type " << static_cast<int>(h);
+            }
+            // Bug #4: NALCN on every compartment except the AIS (the bouton included).
+            EXPECT_EQ(countType(e, seg, MOD_NALCN), seg == c.ais ? 0 : 1);
+        }
+        // Bug #2: never Nav1.2 at 500 /um^2 (or at all) on a soma.
+        EXPECT_EQ(countType(e, c.soma, MOD_AXON_NAV12), 0);
+        // Bug #4: AIS Nav density inside the AIS window.
+        int ais_nav = 0;
+        for (uint32_t k = e.hot().mod_begin[c.ais]; k < e.hot().mod_end[c.ais]; ++k) {
+            const uint32_t j = m.seg_index[k];
+            if (!isNavType(m.type[j])) continue;
+            ++ais_nav;
+            EXPECT_GE(m.density[j], kAisNavDensityMin);
+            EXPECT_LE(m.density[j], kAisNavDensityMax);
+        }
+        EXPECT_GE(ais_nav, 1);
+        // The bouton carries the presynaptic Ca2+ source.
+        EXPECT_EQ(countType(e, c.bouton, MOD_CAV21), 1);
+        // Dendrite and axon leave the soma in different directions.
+        const Vec3& dd = e.cold()[c.dendrite].direction;
+        const Vec3& da = e.cold()[c.ais].direction;
+        EXPECT_LT(dd.x * da.x + dd.y * da.y + dd.z * da.z, 0.99);
+    }
+}
+
+TEST(Blueprints, AllElevenTypesRestStablyAndFire) {
+    for (int ti = 0; ti < kCellTypeCount; ++ti) {
+        const CellType type = static_cast<CellType>(ti);
+        SCOPED_TRACE(cellTypeName(type));
+        BioEngine e;
+        const BuiltCell c = buildCell(e, type, BlueprintPlacement{});
+        ASSERT_TRUE(e.finalize()) << e.lastError();
+        e.setKernelTable(makeStage1KernelTable());
+        e.addCurrentStimulus(c.soma, 1000.0, 1000.0, 3.0);
+        double v_rest_max = -1e9, v_rest_min = 1e9, peak = -1e9;
+        for (int i = 0; i < 52000; ++i) {   // 1 s of rest, then a 3 ms pulse and 300 ms of recovery
+            e.stepFast();
+            const double v = e.V(c.soma);
+            if (e.timeMs() >= 500.0 && e.timeMs() < 1000.0) {
+                v_rest_max = (std::max)(v_rest_max, v);
+                v_rest_min = (std::min)(v_rest_min, v);
+            }
+            if (e.timeMs() >= 1000.0) peak = (std::max)(peak, v);
+        }
+        ASSERT_FALSE(e.hasNonFinite());
+        std::printf("[blueprint] %-20s rest [%.2f, %.2f] mV, peak %.1f mV, final %.2f mV\n", cellTypeName(type), v_rest_min,
+                    v_rest_max, peak, e.V(c.soma));
+        EXPECT_GT(v_rest_min, -80.0);
+        EXPECT_LT(v_rest_max, -64.0);
+        EXPECT_LT(v_rest_max - v_rest_min, 2.0);   // quiet, no spontaneous firing or drift
+        EXPECT_GT(peak, 20.0);                     // overshooting spike
+        EXPECT_LT(e.V(c.soma), -60.0);             // repolarised
+        for (uint32_t seg : {c.soma, c.dendrite, c.ais, c.bouton}) {
+            EXPECT_GT(e.intra(seg, ION_NA), 9.0);
+            EXPECT_LT(e.intra(seg, ION_NA), 12.0);
+            EXPECT_GT(e.intra(seg, ION_K), 135.0);
+            EXPECT_LT(e.intra(seg, ION_K), 145.0);
+            EXPECT_GT(e.ATP(seg), 4.25);
+        }
+    }
+}
+
+// =============================================================================
 // Performance benchmark (reference bench: 64 neurons, 224 segments, 752 synapses)
 // =============================================================================
-// Wall time for 50 ms of simulated time after a 2000-step warm-up. The exact time (ms and
+// Wall time for 50 ms of simulated time after a 2000-step warm-up, in an ACTIVE network: 16 of
+// the 64 neurons receive periodic suprathreshold pulses, so spikes, vesicle release, bouton
+// microdomains and receptor currents are all exercised. The exact time (ms and
 // us/step) is always printed and recorded. The design target is 35 ms at dt 0.025 ms and
 // 20 ms at dt 0.05 ms; CI asserts only a non-flaky ceiling of 250 ms per run, which holds
 // with margin on a slow shared vCPU. Debug builds (NDEBUG undefined) skip the test.
 #ifdef NDEBUG
 namespace {
 
-double benchmarkMs(double dt_ms, std::size_t& segs, std::size_t& syns) {
+struct BenchActivity {
+    int spikes = 0;             // somatic upward crossings of -20 mV in the timed window
+    double min_rrp_frac = 1.0;  // deepest vesicle-pool depletion (persists, so 1 ms probing is exact enough)
+};
+
+double benchmarkMs(double dt_ms, std::size_t& segs, std::size_t& syns, BenchActivity& act) {
     BioEngineConfig cfg;
     cfg.dt_fast_ms = dt_ms;
     BioEngine e(cfg);
@@ -2470,12 +3157,39 @@ double benchmarkMs(double dt_ms, std::size_t& segs, std::size_t& syns) {
     e.setKernelTable(makeStage1KernelTable());
     segs = e.segmentCount();
     syns = e.synapseCount();
+    // Active network: every 4th neuron gets a suprathreshold 1 nA / 2 ms pulse every 10 ms
+    // (staggered by 0.6 ms) during warm-up and the timed window, so the benchmark measures
+    // spikes, release and receptor currents rather than a quiet resting network.
+    const double t_warm_ms = 2000.0 * dt_ms;
+    const double t_end_ms = t_warm_ms + 50.0;
+    for (int i = 0; i < 64; i += 4) {
+        for (double t = 2.0 + 0.6 * (i / 4); t < t_end_ms; t += 10.0) {
+            e.addCurrentStimulus(cells[static_cast<std::size_t>(i)].soma, 1000.0, t, 2.0);
+        }
+    }
     e.run(2000);   // warm-up (builds the gate tables, touches all state)
-    const auto t0 = std::chrono::steady_clock::now();
-    e.run(static_cast<uint64_t>(std::llround(50.0 / dt_ms)));
-    const auto t1 = std::chrono::steady_clock::now();
+    const uint64_t steps = static_cast<uint64_t>(std::llround(50.0 / dt_ms));
+    // Timed window in 1 ms slices; the activity probe between slices is cheap (64 reads).
+    std::vector<bool> above(cells.size(), false);
+    double elapsed_ms = 0.0;
+    const uint64_t slice = static_cast<uint64_t>(std::llround(1.0 / dt_ms));
+    for (uint64_t done = 0; done < steps; done += slice) {
+        const auto t0 = std::chrono::steady_clock::now();
+        e.run((std::min)(slice, steps - done));
+        const auto t1 = std::chrono::steady_clock::now();
+        elapsed_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        for (std::size_t c = 0; c < cells.size(); ++c) {
+            const double v = e.V(cells[c].soma);
+            // A spike stays above -20 mV for ~2 ms, so 1 ms sampling cannot miss it.
+            if (v > -20.0 && !above[c]) ++act.spikes;
+            above[c] = v > -20.0;
+        }
+        for (std::size_t s = 0; s < e.synapseCount(); ++s) {
+            act.min_rrp_frac = (std::min)(act.min_rrp_frac, e.synapses().RRP[s] / e.synapses().RRP_max[s]);
+        }
+    }
     EXPECT_FALSE(e.hasNonFinite());
-    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return elapsed_ms;
 }
 
 } // namespace
@@ -2487,11 +3201,18 @@ TEST(Perf, Benchmark_64N_224S_752Syn) {
 #else
     constexpr double kTarget_dt0p025_ms = 35.0, kTarget_dt0p05_ms = 20.0, kCiCeiling_ms = 250.0;
     std::size_t segs = 0, syns = 0;
-    const double t_fine = benchmarkMs(0.025, segs, syns);
+    BenchActivity act_fine, act_coarse;
+    const double t_fine = benchmarkMs(0.025, segs, syns, act_fine);
     EXPECT_EQ(segs, 224u);
     EXPECT_EQ(syns, 752u);
     std::size_t segs2 = 0, syns2 = 0;
-    const double t_coarse = benchmarkMs(0.05, segs2, syns2);
+    const double t_coarse = benchmarkMs(0.05, segs2, syns2, act_coarse);
+    std::printf("[perf] activity in the timed window: %d / %d somatic spikes, min RRP fraction %.3f / %.3f\n",
+                act_fine.spikes, act_coarse.spikes, act_fine.min_rrp_frac, act_coarse.min_rrp_frac);
+    EXPECT_GE(act_fine.spikes, 64);    // 16 stimulated cells x ~5 pulses in 50 ms
+    EXPECT_GE(act_coarse.spikes, 64);
+    EXPECT_LT(act_fine.min_rrp_frac, 0.5);    // and their synapses release
+    EXPECT_LT(act_coarse.min_rrp_frac, 0.5);
     std::printf("[perf] 64N/%zuS/%zuSyn, 50 ms simulated: dt 0.025 -> %.2f ms (%.2f us/step, target %.0f ms); "
                 "dt 0.05 -> %.2f ms (%.2f us/step, target %.0f ms); CI ceiling %.0f ms\n",
                 segs, syns, t_fine, t_fine * 1000.0 / 2000.0, kTarget_dt0p025_ms,

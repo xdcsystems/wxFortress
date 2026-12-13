@@ -165,6 +165,7 @@ struct SegmentRecord {
     float temperature = 310.15f;
     double I_buffer = 0.0;
     float transcription_signal = 0.0f;
+    std::vector<uint32_t> intra_connection_ids;  // <= kMaxIntraPerSegment, each < num_segments
     float ER_Ca2 = 0.4f;
 };
 
@@ -222,8 +223,13 @@ struct BionDocument {
 // Decode a complete in-memory .bion image. On failure `out` is left empty.
 Status decode(const uint8_t* data, std::size_t size, BionDocument& out);
 
-// Encode as .bion v14 (nuclei are not written).
-std::vector<uint8_t> encode(const BionDocument& doc);
+// Checks a document against every rule decode() enforces (counts, indices, finiteness, types,
+// per-record capacities). encode() refuses any document this rejects.
+Status validate(const BionDocument& doc);
+
+// Encode as .bion v14 (nuclei are not written). Nothing is clamped or dropped: a document that
+// does not fit the format is rejected with the matching status and `out` is left empty.
+Status encode(const BionDocument& doc, std::vector<uint8_t>& out);
 
 const char* statusName(Status s) noexcept;
 

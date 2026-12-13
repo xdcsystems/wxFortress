@@ -53,12 +53,37 @@ inline void commitIonFluxScaled(SegmentHotSoA& hot, std::size_t seg, int ion, do
 }
 
 // B'(x) from a known B(x) without another exponential: B' = (B - B^2) / x - B.
+// Well conditioned for x >= 0 only (B in (0, 1]); for x < 0, B ~ |x| and the formula cancels,
+// so the derivative is taken from the reflection B'(x) = -B'(-x) - 1 with B(-x) evaluated
+// directly (no subtraction of nearly equal numbers).
 inline double bernoulliDerivFromValue(double x, double B) noexcept {
     if (std::abs(x) < 1e-3) {
         const double x2 = x * x;
         return -0.5 + x * (1.0 / 6.0 - x2 * (1.0 / 180.0));
     }
+    if (x < 0.0) {
+        const double Bs = bernoulli(-x);
+        return -((Bs - Bs * Bs) / (-x) - Bs) - 1.0;
+    }
     return (B - B * B) / x - B;
+}
+
+// B(u), B(-u), B'(u), B'(-u) from one exponential, evaluated at |u| so that no step subtracts
+// nearly equal numbers: with a = |u|, B(-a) = B(a) + a and B'(-a) = -B'(a) - 1.
+struct BernoulliPair {
+    double Bp;   // B(u)
+    double Bm;   // B(-u)
+    double dBp;  // B'(u)
+    double dBm;  // B'(-u)
+};
+inline BernoulliPair bernoulliPair(double u) noexcept {
+    const double a = std::abs(u);
+    const double s = bernoulli(a);
+    const double l = s + a;
+    const double ds = bernoulliDerivFromValue(a, s);
+    const double dl = -ds - 1.0;
+    if (u >= 0.0) return BernoulliPair{s, l, ds, dl};
+    return BernoulliPair{l, s, dl, ds};
 }
 
 // ---------------------------------------------------------------------------

@@ -170,6 +170,13 @@ private:
     void slowTier();
     KernelContext makeContext(Tier tier, double dt_ms);
     void boutonStep(uint32_t s, double dt_ms, bool allow_release);
+    // Per-presynaptic-segment terms shared by every synapse of a bouton within one update
+    // pass (V_b and the Cav2.1 steady states depend only on the presynaptic segment).
+    struct BoutonPre { double V_b, m_inf, h_inf, B_plus, B_minus; };   // B(+-u), u = 2 F V_b / RT
+    const BoutonPre& boutonPre(uint32_t pre) noexcept;
+    // Relaxation factors of the bouton Cav2.1 gates and Ca2+ clearance for one step size.
+    struct BoutonDecay { double dt = -1.0, m = 0.0, h = 0.0, ca = 0.0; };
+    const BoutonDecay& boutonDecay(double dt_ms) noexcept;
 
     BioEngineConfig cfg_;
     BioConstants k_;
@@ -207,6 +214,11 @@ private:
     std::vector<uint8_t> stim_active_;
     std::vector<uint32_t> gap_synapses_;
     std::vector<uint8_t> syn_was_active_;
+    std::vector<BoutonPre> bouton_pre_;          // per segment, valid when bouton_epoch_[seg] == bouton_epoch_now_
+    std::vector<uint64_t> bouton_epoch_;
+    uint64_t bouton_epoch_now_ = 1;
+    std::array<BoutonDecay, 2> bouton_decay_{};
+    int bouton_decay_next_ = 0;
 
     double t_ms_ = 0.0;
     uint64_t fast_step_counter_ = 0;

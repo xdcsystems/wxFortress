@@ -70,6 +70,9 @@ uint32_t BioEngine::addModifier(uint32_t seg, uint8_t type, double density,
         return kInvalidIndex;
     }
     PendingModifier pm{seg, type, density, {}, bound_synapse};
+    // Always start from the mechanism's default state (defect-fixed initial values such as
+    // Kv7 PIP2 = 1, Ca-L h_CDI = 1); an explicit state overrides only the slots it supplies.
+    initModifierState(type, pm.state.data());
     std::size_t i = 0;
     for (double v : state) pm.state[i++] = v;
     pending_mods_.push_back(pm);
@@ -159,6 +162,10 @@ bool BioEngine::finalize() {
         if (sp.type != SYNAPSE_TYPE_CHEMICAL) gap_synapses_.push_back(static_cast<uint32_t>(i));
     }
     syn_was_active_.assign(ns, 0u);
+    bouton_pre_.assign(n, BoutonPre{0.0, 0.0, 0.0, 1.0, 1.0});
+    bouton_epoch_.assign(n, 0u);
+    bouton_epoch_now_ = 1;
+    bouton_decay_ = {};
 
     // Modifiers: physical order grouped by (type, segment, insertion).
     const std::size_t nm = pending_mods_.size();
@@ -278,12 +285,11 @@ void BioEngine::refreshGhkCache() noexcept {
     for (std::size_t s = 0; s < hot_.count; ++s) {
         double* q = ghk_cache_.data() + s * kGhkCacheStride;
         for (int za = 1; za <= 2; ++za) {
-            const double u = static_cast<double>(za) * scale * hot_.V_m[s];
-            const double Bp = bernoulli(u);
-            q[0] = u;
-            q[1] = Bp;
-            q[2] = bernoulliDerivFromValue(u, Bp);
-            q[3] = bernoulliDerivFromValue(-u, Bp + u);
+            const BernoulliPair b = bernoulliPair(static_cast<double>(za) * scale * hot_.V_m[s]);
+            q[0] = b.Bp;
+            q[1] = b.Bm;
+            q[2] = b.dBp;
+            q[3] = b.dBm;
             q += 4;
         }
     }
@@ -304,33 +310,64 @@ bool BioEngine::runKernels(Tier tier, double dt_ms) {
     return ctx.discontinuity;
 }
 
-void BioEngine::boutonStep(uint32_t s, double dt_ms, bool allow_release) {
-    const uint32_t pre = syn_.pre_seg[s];
-    const double V_pre = hot_.V_m[pre];
+const BioEngine::BoutonPre& BioEngine::boutonPre(uint32_t pre) noexcept {
+    BoutonPre& b = bouton_pre_[pre];
+    if (bouton_epoch_[pre] == bouton_epoch_now_) return b;
+    bouton_epoch_[pre] = bouton_epoch_now_;
+    // Quasi-static divider: V_b = (g_ax V_axon + g_K E_K + g_Na E_Na) / (g_ax + g_K + g_Na).
     const double E_K = nernst_mV(+1, hot_.intra(pre, ION_K), hot_.extra(pre, ION_K), k_);
     const double E_Na = nernst_mV(+1, hot_.intra(pre, ION_NA), hot_.extra(pre, ION_NA), k_);
-    const double V_b = (kBoutonGAxial_pS * V_pre + kBoutonGK_pS * E_K + kBoutonGNa_pS * E_Na) /
-                       (kBoutonGAxial_pS + kBoutonGK_pS + kBoutonGNa_pS);
+    b.V_b = (kBoutonGAxial_pS * hot_.V_m[pre] + kBoutonGK_pS * E_K + kBoutonGNa_pS * E_Na) /
+            (kBoutonGAxial_pS + kBoutonGK_pS + kBoutonGNa_pS);
+    b.m_inf = boltzmannAct(b.V_b, kCav21MVhalf_mV, kCav21MK_mV);
+    b.h_inf = boltzmannInact(b.V_b, kCav21HVhalf_mV, kCav21HK_mV);
+    const BernoulliPair bern = bernoulliPair(2.0 * k_.F * (b.V_b * 1e-3) / (k_.R * k_.T));
+    b.B_plus = bern.Bp;
+    b.B_minus = bern.Bm;
+    return b;
+}
+
+const BioEngine::BoutonDecay& BioEngine::boutonDecay(double dt_ms) noexcept {
+    for (const BoutonDecay& d : bouton_decay_) {
+        if (d.dt == dt_ms) return d;
+    }
+    BoutonDecay& d = bouton_decay_[static_cast<std::size_t>(bouton_decay_next_)];
+    bouton_decay_next_ ^= 1;
+    // Same factors as rushLarsen() / expDecay() for these constant time constants.
+    auto rl = [dt_ms](double tau) { return (tau <= 1e-12 || dt_ms >= 37.0 * tau) ? 1.0 : -std::expm1(-dt_ms / tau); };
+    d.dt = dt_ms;
+    d.m = rl(kCav21MTau_ms);
+    d.h = rl(kCav21HTau_ms);
+    d.ca = expDecay(dt_ms, kBoutonCaTau_ms);
+    return d;
+}
+
+void BioEngine::boutonStep(uint32_t s, double dt_ms, bool allow_release) {
+    const uint32_t pre = syn_.pre_seg[s];
+    const BoutonPre& bp = boutonPre(pre);
+    const BoutonDecay& dk = boutonDecay(dt_ms);
 
     // Cav2.1 m^2 h, both gates integrated (defect #14).
     double& m = syn_.bouton_cav_m[s];
     double& h = syn_.bouton_cav_h[s];
-    m = rushLarsen(m, boltzmannAct(V_b, kCav21MVhalf_mV, kCav21MK_mV), dt_ms, kCav21MTau_ms);
-    h = rushLarsen(h, boltzmannInact(V_b, kCav21HVhalf_mV, kCav21HK_mV), dt_ms, kCav21HTau_ms);
+    m += (bp.m_inf - m) * dk.m;
+    h += (bp.h_inf - h) * dk.h;
     const double open = m * m * h;
 
     double& ca = syn_.bouton_Ca[s];
     double& ca_o = hot_.extra(pre, ION_CA);
     const double vex = hot_.vol_extra[pre];
-    const double I_Ca = ghkCurrent_pA(kBoutonCav21PermArea_um3_per_ms * kBoutonCav21Count, 2, V_b,
-                                      ca, ca_o, 1.0, open, k_);
+    // ghkCurrent_pA(P A, z = 2, V_b, ca, ca_o, 1, open) with the shared Bernoulli terms.
+    const double zf = 2.0 * k_.F;
+    const double I_Ca = kBoutonCav21PermArea_um3_per_ms * kBoutonCav21Count * open * kGhkToPa *
+                        (zf * (ca * bp.B_minus - ca_o * bp.B_plus));
     // Influx: amount leaving the cleft-side ECS pool into the bouton microdomain (conservative).
     double n_in = -ionAmountFromCharge(I_Ca, 2, dt_ms, k_.F);   // > 0 for inward current
     n_in = (std::min)(n_in, ca_o * vex);                          // never overdraw the ECS pool
     ca += n_in / kBoutonVolume_um3;
     ca_o -= n_in / vex;
     // Clearance back to the ECS pool with exact exponential decay towards rest.
-    const double ca_new = kBoutonCaRest_mM + (ca - kBoutonCaRest_mM) * expDecay(dt_ms, kBoutonCaTau_ms);
+    const double ca_new = kBoutonCaRest_mM + (ca - kBoutonCaRest_mM) * dk.ca;
     const double n_out = (ca - ca_new) * kBoutonVolume_um3;
     ca = ca_new;
     ca_o += n_out / vex;
@@ -347,12 +384,15 @@ void BioEngine::boutonStep(uint32_t s, double dt_ms, bool allow_release) {
 
 void BioEngine::updateActiveSynapsesFast() {
     syn_.active_count = 0;
+    ++bouton_epoch_now_;   // new V^n: presynaptic bouton terms are recomputed on first use
     for (std::size_t i = 0; i < syn_.count; ++i) {
         if (syn_.type[i] != SYNAPSE_TYPE_CHEMICAL) continue;
         const bool active = hot_.V_m[syn_.pre_seg[i]] > kActiveSynVPre_mV ||
                             syn_.bouton_Ca[i] > kActiveSynCaFactor * kBoutonCaRest_mM ||
                             syn_.cleft_nt[i] > kActiveSynCleftMin_mM;
-        syn_was_active_[i] = active ? 1u : 0u;
+        // Accumulated over the whole medium window (reset by mediumTier()): a synapse that was
+        // active on any fast step of the window is never integrated again at dt_med.
+        if (active) syn_was_active_[i] = 1u;
         if (!active) continue;
         syn_.active[syn_.active_count++] = static_cast<uint32_t>(i);
         boutonStep(static_cast<uint32_t>(i), dt_fast_, true);
@@ -458,6 +498,7 @@ void BioEngine::mediumTier() {
     const double dt_med = static_cast<double>(medium_ratio_) * dt_fast_;
     ++medium_steps_;
     const double spine_decay = expDecay(dt_med, kSpineCaTau_ms);
+    ++bouton_epoch_now_;   // bouton terms are recomputed from the current state
     for (std::size_t i = 0; i < syn_.count; ++i) {
         if (syn_.type[i] != SYNAPSE_TYPE_CHEMICAL) continue;
         // Vesicle priming.
@@ -474,6 +515,7 @@ void BioEngine::mediumTier() {
             boutonStep(static_cast<uint32_t>(i), dt_med, false);
             syn_.cleft_nt[i] *= expDecay(dt_med, syn_.tau_clearance[i]);
         }
+        syn_was_active_[i] = 0u;   // start of the next medium window
     }
     if (syn_.count != 0) ++syn_.spine_avg_samples;
 

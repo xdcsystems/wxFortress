@@ -230,7 +230,7 @@ constexpr Template kTemplates[kCellTypeCount] = {
     // VTA_Dopamine
     {"VTA_Dopamine", 8.0, kVtaSomaMods, BIO_COUNT(kVtaSomaMods), kDensK2pVta, kDensNalcnDa,
      90.0, 1.2, {0.0, 1.0, 0.0}, kVtaDendMods, BIO_COUNT(kVtaDendMods),
-     {0.0, 1.0, 0.0}, kAisLengthShort_um, 50.0, 0.4, kInterAxonMods, BIO_COUNT(kInterAxonMods)},
+     {0.0, -1.0, 0.0}, kAisLengthShort_um, 50.0, 0.4, kInterAxonMods, BIO_COUNT(kInterAxonMods)},
     // Serotonergic_Raphe
     {"Serotonergic_Raphe", 10.0, kRapheSomaMods, BIO_COUNT(kRapheSomaMods), kDensK2pSoma, kDensNalcnRaphe,
      75.0, 0.8, {0.0, 1.0, 0.0}, kRapheDendMods, BIO_COUNT(kRapheDendMods),
@@ -265,6 +265,7 @@ bool isNav(uint8_t type) noexcept {
 // Adds one mechanism with its default state. All guards for blueprint bugs #2, #3, #4 live here.
 void addMechanism(BioEngine& engine, Comp& c, uint8_t type, double density) {
     if (c.seg == kInvalidIndex || !isStage1Mechanism(type)) return;
+    if (!(density > 0.0)) return;                                     // no dead zero-density modifiers
     if (c.used[type]) return;                                         // Blueprint bug #3 fixed
     if (c.kind == Kind::Soma && type == MOD_AXON_NAV12) return;       // Blueprint bug #2 fixed
     if (c.kind == Kind::Ais && type == MOD_NALCN) return;            // Blueprint bug #4 fixed
@@ -397,7 +398,8 @@ BuiltCell buildCell(BioEngine& engine, CellType type, const BlueprintPlacement& 
         if (axon.seg != kInvalidIndex) {
             built.bouton = axon.seg;
             addList(engine, axon, t.axon_mods, t.n_axon_mods);
-            addHomeostasis(engine, axon, kDensK2pSoma, 0.0);
+            // NALCN on every compartment except the AIS (calibrated soma density, see header).
+            addHomeostasis(engine, axon, kDensK2pSoma, t.nalcn_soma);
             engine.connect(axon_parent, axon.seg);
         }
     }

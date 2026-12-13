@@ -14,7 +14,7 @@ A lightweight, cross-platform Arkanoid-style desktop game built with **C++17**, 
 - **Analytical Swept-Circle Physics (`src/Shapes/BallPhysics.hpp`)**: Continuous collision detection (CCD) for walls, bricks, and paddle edges -- eliminates tunneling at high ball speeds, resolves exact corner/seam bounces, and runs deterministically on the UI loop without async data races.
 - **Hardware-Accelerated Video Playback (`src/Video/`, `src/Renderer/VideoRenderer.*`)**: Plays the intro sequence (`wxFortress.vid`) using FFmpeg with **DXVA2** on Windows and **VAAPI/VDPAU** on Linux, rendering YUV420P/NV12 frames via OpenGL fragment shaders. Includes automatic DPB Level 4.1 validation for legacy ATI/AMD UVD/UVD+ GPUs with clean software fallback.
 - **Self-Contained Vendored Dependencies**: All third-party libraries are pinned as Git submodules or vendored archives in `external/` for reproducible, offline-safe builds that do not break on upstream API deprecations.
-- **Automated GoogleTest Verification**: Both `ut_BallPhysics` (10 analytical physics & 100k-tick endurance tests) and `ut_Fortress` (9 wxWidgets/OpenGL/GLEW integration tests) are wired into the CMake build (`run_tests` target) and run automatically.
+- **Automated GoogleTest Verification**: `ut_BallPhysics` (10 analytical physics & 100k-tick endurance tests), `ut_Fortress` (9 wxWidgets/OpenGL/GLEW integration tests) and `ut_BioCore` (66 headless BioCore tests plus 2 opt-in 60-minute soak tests) are wired into the CMake build (`run_tests` target) and run automatically.
 
 ### Vendored Dependencies
 
@@ -57,7 +57,7 @@ cd wxFortress
 ### Windows (WinLibs i686 / MinGW32 + Ninja -- Recommended & CI-Verified)
 
 1. Install [WinLibs i686 (GCC 16.2.0 UCRT + CMake + Ninja)](https://github.com/brechtsanders/winlibs_mingw/releases) and add `mingw32\bin` to `PATH`.
-2. Configure and build (builds `wxFortress.exe`, copies runtime DLLs/resources to `.bin/`, and runs all 19 GoogleTest checks automatically):
+2. Configure and build (builds `wxFortress.exe`, copies runtime DLLs/resources to `.bin/`, and runs all 85 default GoogleTest checks of `ut_BallPhysics`, `ut_Fortress` and `ut_BioCore` automatically):
 
 ```powershell
 cmake -S . -B ..\wxFortress-build -G Ninja `
@@ -129,7 +129,7 @@ Every default build (`cmake --build <build-dir> -j`) executes the `run_tests` ta
 - **`ut_BallPhysics`** (10 GoogleTest cases): diagonal & face reflections, paddle edge & side-graze handling, simultaneous corner hits, brick seam hits, anti-tunneling at 1200 px/s, NaN safety, bounded paddle acceleration, and a 100,000-tick endurance simulation.
 - **`ut_Fortress`** (9 GoogleTest/GoogleMock cases): `wxApp` lifecycle, resource archive loading (`wxFortress.dat`), `wxFrame`/`wxGLCanvas` creation, GLEW/OpenGL initialization, `SpriteRenderer`, `Brick`, and `Ball` creation. (In headless CI environments without a GL 2.0+ GPU, `run_tests` automatically filters to the non-shader integration subset.)
 
-- **`ut_BioCore`** (GoogleTest, headless): BioCore numerical core (GHK / Bernoulli / Rush-Larsen oracles), Hines tree solvers, Scharfetter-Gummel molar ion transport (conservation and Boltzmann steady state), Crank-Nicolson convergence, the 120 Hz Bresenham pacer, synaptic release with delay, and bit-exact determinism. BioCore can also be built standalone without wxWidgets: `cmake -S external/BioCore -B <dir>`.
+- **`ut_BioCore`** (66 GoogleTest cases, headless; plus 2 opt-in `DISABLED_LongStability_60Min_*` soak tests): BioCore numerical core (GHK / Bernoulli / Rush-Larsen oracles), Hines tree solvers, Scharfetter-Gummel molar ion transport (conservation and Boltzmann steady state), Crank-Nicolson convergence, the 120 Hz Bresenham pacer, synaptic release with delay, one regression test per audited defect (D01-D14), the Stage 0 scenarios G0-G5, 10 s stability of a 4-compartment neuron and a 16-neuron E/I circuit, closed-system conservation with spikes and synapses, the `.bion` v14 codec (exact round trip and every error code), all 11 cleaned cell blueprints, bit-exact determinism and an active-network benchmark (64 neurons / 224 segments / 752 synapses). BioCore can also be built standalone without wxWidgets: `cmake -S external/BioCore -B <dir>`.
 
 You can also invoke tests via CTest:
 
@@ -156,4 +156,12 @@ equations and calibrated neuron blueprints of **Vitaly A. Feshin's MindCopy** pr
 The selected code was re-implemented, translated and bug-fixed for wxFortress.
 The upstream repositories are proprietary Source-Available (ALL RIGHTS RESERVED): free for
 non-commercial, research and educational use; commercial use requires a separate agreement
-with the author. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+with the author.
+
+**License scope of the adapted library:** the adapted library itself (`external/BioCore/`,
+the `wxfortress_biocore` static library) and every build that links `wxfortress_biocore`
+(including `wxFortress` and `ut_BioCore` when they link it) inherit the MindCopy terms: they
+may be used for non-commercial, research and educational purposes only. Any commercial use of
+`external/BioCore/` or of such builds requires a separate agreement with Vitaly A. Feshin.
+The permissive license of the rest of wxFortress does not extend to `external/BioCore/`.
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

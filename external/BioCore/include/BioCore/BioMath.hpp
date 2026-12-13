@@ -105,6 +105,11 @@ inline double boltzmannInact(double V_mV, double vhalf_mV, double k_mV) noexcept
 // Hill function x^n / (x^n + K^n), defined as 0 for x <= 0.
 inline double hill(double x, double K, double n) noexcept {
     if (!(x > 0.0)) return 0.0;
+    if (n == 4.0) {   // synaptotagmin release (n = 4): exact products instead of pow()
+        const double x2 = x * x, k2 = K * K;
+        const double xn = x2 * x2;
+        return xn / (xn + k2 * k2);
+    }
     const double xn = std::pow(x, n);
     return xn / (xn + std::pow(K, n));
 }

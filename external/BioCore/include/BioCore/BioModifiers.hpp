@@ -89,8 +89,9 @@ struct KernelContext {
     uint64_t fast_step = 0;
     bool discontinuity = false;
     // Per-segment Bernoulli cache for the GHK exponential at V^n (fast tier only, else null).
-    // Layout [seg * kGhkCacheStride + 4 * (|z| - 1) + k], k: 0 u = |z| F V / RT, 1 B(u),
-    // 2 B'(u), 3 B'(-u). For negative z use u -> -u (swap B(u) <-> B(-u) = B(u) + u).
+    // Layout [seg * kGhkCacheStride + 4 * (|z| - 1) + k] with u = |z| F V / RT, k: 0 B(u),
+    // 1 B(-u), 2 B'(u), 3 B'(-u) (all evaluated at |u|, see bernoulliPair). For negative z
+    // use u -> -u (swap k 0 <-> 1 and 2 <-> 3).
     const double* ghk_cache = nullptr;
     // Per-engine gate lookup tables (fast tier only, else null: exact formulas are used).
     GateTableCache* gates = nullptr;

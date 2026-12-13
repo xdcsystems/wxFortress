@@ -27,3 +27,15 @@ code from the upstream projects is included.
 **Upstream license:** proprietary Source-Available, ALL RIGHTS RESERVED. The upstream code is
 free for non-commercial, research and educational use; **commercial use requires a separate
 agreement with the author** (Vitaly A. Feshin, MindCopy).
+
+**License of the adapted library and of derived builds:** the adapted library itself
+(everything under `external/BioCore/`, built as the `wxfortress_biocore` static library) is a
+derivative of the upstream code and inherits its terms: it is licensed for **non-commercial,
+research and educational use only**. The same restriction applies to every binary or build
+that links `wxfortress_biocore` (for example `wxFortress` when it links the library, and the
+`ut_BioCore` test executable). Commercial use of `external/BioCore/`, or of any build linking
+it, requires a **separate agreement with Vitaly A. Feshin**. The license of the remaining
+wxFortress sources does not apply to `external/BioCore/` and does not relax these terms.
+
+**Tests:** the port is covered by the `ut_BioCore` GoogleTest suite (`tests/ut_BioCore.cpp`,
+66 default tests plus 2 opt-in soak tests), which is part of the `run_tests` target.

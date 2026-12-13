@@ -184,18 +184,17 @@ inline double ghkAddPA(KernelContext& c, uint32_t seg, int ion, double pa) noexc
     if (c.ghk_cache != nullptr && z != 0 && (z == 1 || z == -1 || z == 2 || z == -2)) {
         // Cached per-segment exponential (computed once per fast step from V^n).
         const double* q = c.ghk_cache + seg * kGhkCacheStride + 4u * static_cast<std::size_t>((z < 0 ? -z : z) - 1);
-        const double u_abs = q[0];
         if (z > 0) {
-            Bp = q[1]; Bm = q[1] + u_abs; dBp = q[2]; dBm = q[3];
+            Bp = q[0]; Bm = q[1]; dBp = q[2]; dBm = q[3];
         } else {
-            Bp = q[1] + u_abs; Bm = q[1]; dBp = q[3]; dBm = q[2];
+            Bp = q[1]; Bm = q[0]; dBp = q[3]; dBm = q[2];
         }
     } else {
-        const double u = zF * (c.hot->V_m[seg] * 1e-3) / RT;
-        Bp = bernoulli(u);
-        Bm = Bp + u;
-        dBp = bernoulliDerivFromValue(u, Bp);
-        dBm = bernoulliDerivFromValue(-u, Bm);
+        const BernoulliPair bp = bernoulliPair(zF * (c.hot->V_m[seg] * 1e-3) / RT);
+        Bp = bp.Bp;
+        Bm = bp.Bm;
+        dBp = bp.dBp;
+        dBm = bp.dBm;
     }
     const double I = pa * kGhkToPa * zF * (ci * Bm - co * Bp);
     const double du = (zF * 1e-3) / RT;

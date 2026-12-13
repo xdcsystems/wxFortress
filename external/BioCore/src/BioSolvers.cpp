@@ -205,8 +205,9 @@ void sgEdgeBernoulli(const HinesTopology& topo, int z_abs, const BioConstants& k
             continue;
         }
         const double u = u_scale * (V_seg[topo.order[i]] - V_seg[topo.order[static_cast<std::size_t>(p)]]);
-        Bp[i] = bernoulli(u);
-        Bm[i] = Bp[i] + u;  // B(-u) = B(u) + u
+        const BernoulliPair b = bernoulliPair(u);   // evaluated at |u|: no cancellation
+        Bp[i] = b.Bp;
+        Bm[i] = b.Bm;
     }
 }
 
@@ -248,9 +249,9 @@ void sgMolarTransportBEPrecomputed(const HinesTopology& topo, HinesWorkspace& ws
         const double u_scale = static_cast<double>(z) * k.F * 1e-3 / (k.R * k.T);
         for (const LoopEdge& e : topo.loop_edges) {
             const double u = u_scale * (V_seg[e.a] - V_seg[e.b]);
-            const double B = bernoulli(u);
+            const BernoulliPair B = bernoulliPair(u);
             const double J = D_um2_per_ms * e.geom_um *
-                             ((B + u) * conc[e.a * stride + offset] - B * conc[e.b * stride + offset]);
+                             (B.Bm * conc[e.a * stride + offset] - B.Bp * conc[e.b * stride + offset]);
             rhs[topo.pos_of[e.a]] -= dt_ms * J;
             rhs[topo.pos_of[e.b]] += dt_ms * J;
         }

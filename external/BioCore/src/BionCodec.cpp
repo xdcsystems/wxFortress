@@ -39,6 +39,7 @@ Status readModifier(const uint8_t* p, ModifierRecord& m) noexcept {
         m.state[static_cast<std::size_t>(i)] = v;
     }
     m.active_vars = p[ModifierOff::active_vars];
+    if (m.active_vars > static_cast<uint8_t>(kMaxStateVars)) return Status::BadModifierCount;
     m.flags = p[ModifierOff::flags];
     return Status::Ok;
 }
@@ -111,10 +112,12 @@ Status readSegment(const uint8_t* p, uint64_t num_segments, SegmentRecord& s) {
     }
     const unsigned ic = p[intra_connection_count];
     if (ic > static_cast<unsigned>(kMaxIntraPerSegment)) return Status::BadConnection;
+    s.intra_connection_ids.clear();
+    s.intra_connection_ids.reserve(ic);
     for (unsigned i = 0; i < ic; ++i) {
-        if (readU32LE(p + intra_connection_ids + static_cast<std::size_t>(i) * 4u) >= num_segments) {
-            return Status::BadConnection;
-        }
+        const uint32_t cid = readU32LE(p + intra_connection_ids + static_cast<std::size_t>(i) * 4u);
+        if (cid >= num_segments) return Status::BadConnection;
+        s.intra_connection_ids.push_back(cid);
     }
     return Status::Ok;
 }
@@ -184,8 +187,76 @@ void writeF64Array(uint8_t* p, const double* src, int n) noexcept {
     for (int i = 0; i < n; ++i) writeF64LE(p + static_cast<std::size_t>(i) * 8u, src[i]);
 }
 
-std::size_t clampCount(std::size_t n, int cap) noexcept {
-    return n < static_cast<std::size_t>(cap) ? n : static_cast<std::size_t>(cap);
+// Neuron segment range inside [0, num_segments) and soma inside its own range.
+bool neuronRangeOk(const NeuronRecord& n, uint64_t num_segments) noexcept {
+    const uint64_t begin = n.segment_start;
+    const uint64_t end = begin + static_cast<uint64_t>(n.segment_count);
+    return end <= num_segments && n.soma_index >= begin && n.soma_index < end &&
+           static_cast<uint64_t>(n.soma_index) < num_segments;
+}
+
+template <class T, std::size_t N>
+bool allFinite(const std::array<T, N>& a) noexcept {
+    for (T v : a) {
+        if (!fin(v)) return false;
+    }
+    return true;
+}
+
+Status validateModifier(const ModifierRecord& m) noexcept {
+    if (m.type >= kModTypeCount) return Status::BadModifierType;
+    if (!fin(m.density) || !allFinite(m.state)) return Status::NonFinite;
+    if (m.active_vars > static_cast<uint8_t>(kMaxStateVars)) return Status::BadModifierCount;
+    return Status::Ok;
+}
+
+Status validateModifierList(const std::vector<ModifierRecord>& list, int cap) noexcept {
+    if (list.size() > static_cast<std::size_t>(cap)) return Status::BadModifierCount;
+    for (const ModifierRecord& m : list) {
+        const Status s = validateModifier(m);
+        if (s != Status::Ok) return s;
+    }
+    return Status::Ok;
+}
+
+Status validateSegment(const SegmentRecord& s, uint64_t num_segments) noexcept {
+    for (int i = 0; i < 3; ++i) {
+        if (!fin(s.position[i]) || !fin(s.direction[i])) return Status::NonFinite;
+    }
+    if (!fin(s.length) || !fin(s.radius) || !(s.radius > 0.0f) || s.length < 0.0f) return Status::NonFinite;
+    if (!fin(s.V_m) || !allFinite(s.intra_ions) || !allFinite(s.extra_ions) || !allFinite(s.intra_nt) ||
+        !allFinite(s.neurotransmitter)) {
+        return Status::NonFinite;
+    }
+    const Status ms = validateModifierList(s.modifiers, kMaxModifiersPerSegment);
+    if (ms != Status::Ok) return ms;
+    if (!fin(s.ATP_level) || !fin(s.temperature) || !fin(s.I_buffer) || !fin(s.transcription_signal) ||
+        !fin(s.ER_Ca2)) {
+        return Status::NonFinite;
+    }
+    if (s.intra_connection_ids.size() > static_cast<std::size_t>(kMaxIntraPerSegment)) return Status::BadConnection;
+    for (uint32_t cid : s.intra_connection_ids) {
+        if (cid >= num_segments) return Status::BadConnection;
+    }
+    return Status::Ok;
+}
+
+Status validateSynapse(const SynapseRecord& s, uint64_t num_segments) noexcept {
+    if (s.pre_segment >= num_segments || s.post_segment >= num_segments ||
+        s.type >= static_cast<uint8_t>(kSynapseTypeCount)) {
+        return Status::BadSynapse;
+    }
+    const float all[] = {s.weight, s.delay, s.pre_area, s.post_area, s.release_probability,
+                         s.release_amount, s.facilitation, s.depression, s.tau_clearance, s.RRP,
+                         s.RRP_max, s.RRP_recovery, s.bouton_Ca, s.spine_Ca, s.spine_camkii,
+                         s.spine_calcineurin};
+    for (float v : all) {
+        if (!fin(v)) return Status::NonFinite;
+    }
+    if (!allFinite(s.cleft_neurotransmitter)) return Status::NonFinite;
+    const Status a = validateModifierList(s.pre_autoreceptors, kMaxPreAutoreceptors);
+    if (a != Status::Ok) return a;
+    return validateModifierList(s.post_receptors, kMaxPostReceptors);
 }
 
 } // namespace
@@ -256,9 +327,7 @@ Status decode(const uint8_t* data, std::size_t size, BionDocument& out) {
         n.soma_index = readU32LE(p + NeuronOff::soma_index);
         n.threshold = readF32LE(p + NeuronOff::threshold);
         n.type = p[NeuronOff::type];
-        if (static_cast<uint64_t>(n.segment_start) + static_cast<uint64_t>(n.segment_count) > n_segments) {
-            return Status::BadNeuron;
-        }
+        if (!neuronRangeOk(n, n_segments)) return Status::BadNeuron;
         if (!fin(n.threshold)) return Status::NonFinite;
         doc.neurons.push_back(n);
     }
@@ -296,21 +365,52 @@ Status decode(const uint8_t* data, std::size_t size, BionDocument& out) {
     return Status::Ok;
 }
 
-std::vector<uint8_t> encode(const BionDocument& doc) {
+Status validate(const BionDocument& doc) {
     const uint64_t n_neurons = doc.neurons.size();
     const uint64_t n_segments = doc.segments.size();
     const uint64_t n_intra = doc.connections.size();
     const uint64_t n_synapses = doc.synapses.size();
     const uint64_t u32max = 0xFFFFFFFFull;
     if (n_neurons > u32max || n_segments > u32max || n_intra > u32max || n_synapses > u32max) {
-        return {};
+        return Status::TooLarge;
     }
     // Per-term bound 2^32 * 2^12 keeps the sum far from overflow.
+    const uint64_t total = kHeaderSize + n_neurons * kNeuronSize + n_segments * kSegmentSize +
+                           n_intra * kIntraConnectionSize + n_synapses * kSynapseSize;
+    if (total > kMaxFileBytes) return Status::TooLarge;
+    if (doc.version < kVersionMin || doc.version > kVersion) return Status::BadVersion;
+    if (n_segments == 0) return Status::ZeroSegments;
+    if (!fin(doc.voxel_size)) return Status::NonFinite;
+    for (const NeuronRecord& n : doc.neurons) {
+        if (!neuronRangeOk(n, n_segments)) return Status::BadNeuron;
+        if (!fin(n.threshold)) return Status::NonFinite;
+    }
+    for (const SegmentRecord& s : doc.segments) {
+        const Status st = validateSegment(s, n_segments);
+        if (st != Status::Ok) return st;
+    }
+    for (const IntraConnectionRecord& c : doc.connections) {
+        if (c.segment_a >= n_segments || c.segment_b >= n_segments) return Status::BadConnection;
+    }
+    for (const SynapseRecord& s : doc.synapses) {
+        const Status st = validateSynapse(s, n_segments);
+        if (st != Status::Ok) return st;
+    }
+    return Status::Ok;
+}
+
+Status encode(const BionDocument& doc, std::vector<uint8_t>& out) {
+    out.clear();
+    const Status valid = validate(doc);
+    if (valid != Status::Ok) return valid;
+    const uint64_t n_neurons = doc.neurons.size();
+    const uint64_t n_segments = doc.segments.size();
+    const uint64_t n_intra = doc.connections.size();
+    const uint64_t n_synapses = doc.synapses.size();
     const uint64_t off_segment = kHeaderSize + n_neurons * kNeuronSize;
     const uint64_t off_intra = off_segment + n_segments * kSegmentSize;
     const uint64_t off_synapse = off_intra + n_intra * kIntraConnectionSize;
     const uint64_t total = off_synapse + n_synapses * kSynapseSize;
-    if (total > kMaxFileBytes) return {};
 
     std::vector<uint8_t> buf(static_cast<std::size_t>(total), 0u);
     uint8_t* b = buf.data();
@@ -368,7 +468,7 @@ std::vector<uint8_t> encode(const BionDocument& doc) {
         writeF64Array(p + extra_ions, s.extra_ions.data(), kIonMax);
         writeF32Array(p + intra_nt, s.intra_nt.data(), kNtCount);
         writeF32Array(p + neurotransmitter, s.neurotransmitter.data(), kNtCount);
-        const std::size_t mc = clampCount(s.modifiers.size(), kMaxModifiersPerSegment);
+        const std::size_t mc = s.modifiers.size();   // <= kMaxModifiersPerSegment (validated)
         for (std::size_t k = 0; k < mc; ++k) {
             writeModifier(p + modifiers + k * kModifierArrayStride, s.modifiers[k]);
         }
@@ -378,7 +478,10 @@ std::vector<uint8_t> encode(const BionDocument& doc) {
         writeF32LE(p + temperature, s.temperature);
         writeF64LE(p + I_buffer, s.I_buffer);
         writeF32LE(p + transcription_signal, s.transcription_signal);
-        p[intra_connection_count] = 0u;
+        for (std::size_t k = 0; k < s.intra_connection_ids.size(); ++k) {
+            writeU32LE(p + intra_connection_ids + k * 4u, s.intra_connection_ids[k]);
+        }
+        p[intra_connection_count] = static_cast<uint8_t>(s.intra_connection_ids.size());
         writeF32LE(p + ER_Ca2, s.ER_Ca2);
     }
 
@@ -402,12 +505,12 @@ std::vector<uint8_t> encode(const BionDocument& doc) {
         writeF32LE(p + delay, s.delay);
         writeF32LE(p + pre_area, s.pre_area);
         writeF32LE(p + post_area, s.post_area);
-        const std::size_t pre_n = clampCount(s.pre_autoreceptors.size(), kMaxPreAutoreceptors);
+        const std::size_t pre_n = s.pre_autoreceptors.size();   // validated <= cap
         for (std::size_t k = 0; k < pre_n; ++k) {
             writeModifier(p + pre_autoreceptors + k * kModifierArrayStride, s.pre_autoreceptors[k]);
         }
         p[pre_autoreceptor_count] = static_cast<uint8_t>(pre_n);
-        const std::size_t post_n = clampCount(s.post_receptors.size(), kMaxPostReceptors);
+        const std::size_t post_n = s.post_receptors.size();     // validated <= cap
         for (std::size_t k = 0; k < post_n; ++k) {
             writeModifier(p + post_receptors + k * kModifierArrayStride, s.post_receptors[k]);
         }
@@ -427,7 +530,8 @@ std::vector<uint8_t> encode(const BionDocument& doc) {
         writeF32LE(p + spine_camkii, s.spine_camkii);
         writeF32LE(p + spine_calcineurin, s.spine_calcineurin);
     }
-    return buf;
+    out = std::move(buf);
+    return Status::Ok;
 }
 
 const char* statusName(Status s) noexcept {
