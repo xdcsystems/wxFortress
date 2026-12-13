@@ -31,17 +31,24 @@
 //   #2 no MOD_AXON_NAV12 on a soma -> addMechanism() guard + Serotonergic_Raphe template
 //   #3 each mechanism type at most once per segment -> addMechanism() guard
 //   #4 no NALCN in the AIS; AIS Nav density clamped to 110..300 -> addMechanism() guard
-#include "BioCore/BioBlueprints.hpp"
-#include "BioCore/BioEngine.hpp"
-#include "BioCore/BioModifiers.hpp"
-
 #include <array>
 #include <cmath>
 #include <cstddef>
 
+#include "BioCore/BioBlueprints.hpp"
+#include "BioCore/BioEngine.hpp"
+#include "BioCore/BioModifiers.hpp"
+#include "BioBlueprintsDetail.hpp"
+
 namespace BioCore {
 
 namespace {
+
+using detail::Comp;
+using detail::DirSpec;
+using detail::Kind;
+using detail::ModSpec;
+using detail::Template;
 
 // ---- Named densities (upstream library units) ------------------------------------------------
 // Homeostasis (Blueprint bug #1: one block, CA_LEAK is always 0.001).
@@ -88,37 +95,7 @@ constexpr double kDensGpcr           = 1.0;
 constexpr double kDensCampPka        = 1.0;
 constexpr double kDensDarpp32        = 1.0;
 
-// ---- Template description ---------------------------------------------------------------------
-struct ModSpec {
-    uint8_t type;
-    double density;
-};
-
-struct DirSpec {
-    double x, y, z;
-};
-
-struct Template {
-    const char* name;
-    double soma_radius_um;
-    const ModSpec* soma_mods;
-    std::size_t n_soma_mods;
-    double k2p_soma;
-    double nalcn_soma;
-    // lumped dendrite
-    double dend_length_um;
-    double dend_radius_um;
-    DirSpec dend_dir;
-    const ModSpec* dend_mods;
-    std::size_t n_dend_mods;
-    // axon
-    DirSpec axon_dir;
-    double ais_length_um;
-    double axon_length_um;
-    double axon_radius_um;
-    const ModSpec* axon_mods;
-    std::size_t n_axon_mods;
-};
+// Template records (ModSpec, DirSpec, Template, Kind, Comp): see BioBlueprintsDetail.hpp.
 
 #define BIO_COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -248,15 +225,6 @@ constexpr Template kTemplates[kCellTypeCount] = {
 #undef BIO_COUNT
 
 // ---- Construction helpers ----------------------------------------------------------------------
-enum class Kind : uint8_t { Soma, Dendrite, Ais, Axon };
-
-// One compartment under construction. `used` records which mechanism types are already on the
-// segment, so each type is added at most once (Blueprint bug #3, structural guarantee).
-struct Comp {
-    uint32_t seg = kInvalidIndex;
-    Kind kind = Kind::Soma;
-    std::array<bool, kModTableSize> used{};
-};
 
 bool isNav(uint8_t type) noexcept {
     return type == MOD_AXON_NAV16 || type == MOD_AXON_NAV12 || type == MOD_NAV11;

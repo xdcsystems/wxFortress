@@ -1,10 +1,10 @@
 // BioCore - BioSolvers.cpp: Hines tree elimination, CN/Rannacher cable step and
 // implicit Scharfetter-Gummel molar ion transport.
-#include "BioCore/BioSolvers.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <deque>
+
+#include "BioCore/BioSolvers.hpp"
 
 namespace BioCore {
 

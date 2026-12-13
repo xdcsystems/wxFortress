@@ -7,13 +7,13 @@
 //   * commitIonFlux(): the single route by which transmembrane currents move ions.
 #pragma once
 
-#include "BioCore/BioMath.hpp"
-#include "BioCore/BioTypes.hpp"
-
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "BioCore/BioMath.hpp"
+#include "BioCore/BioTypes.hpp"
 
 namespace BioCore {
 
@@ -78,17 +78,18 @@ struct BernoulliPair {
 };
 // Same as bernoulliPair(u) from a known em1_abs = expm1(|u|) (ignored when |u| < 1e-4 or
 // |u| > 700). For |z| = 2 the caller can pass expm1(2a) = em1 (em1 + 2) from the |z| = 1 value.
-inline BernoulliPair bernoulliPairFromExpm1(double u, double em1_abs) noexcept {
-    const double a = std::abs(u);
-    double s;
+// B(a) for a = |u| >= 0 from em1_abs = expm1(a): series near 0, 0 beyond 700.
+inline double bernoulliAbsFromExpm1(double a, double em1_abs) noexcept {
     if (a < 1e-4) {
         const double a2 = a * a;
-        s = 1.0 - 0.5 * a + a2 * (1.0 / 12.0 - a2 * (1.0 / 720.0));
-    } else if (a > 700.0) {
-        s = 0.0;
-    } else {
-        s = a / em1_abs;
+        return 1.0 - 0.5 * a + a2 * (1.0 / 12.0 - a2 * (1.0 / 720.0));
     }
+    if (a > 700.0) return 0.0;
+    return a / em1_abs;
+}
+inline BernoulliPair bernoulliPairFromExpm1(double u, double em1_abs) noexcept {
+    const double a = std::abs(u);
+    const double s = bernoulliAbsFromExpm1(a, em1_abs);
     const double l = s + a;
     const double ds = bernoulliDerivFromValue(a, s);
     const double dl = -ds - 1.0;

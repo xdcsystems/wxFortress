@@ -3,12 +3,12 @@
 // Rush-Larsen exponential integrator, Boltzmann helpers and a deterministic PRNG.
 #pragma once
 
-#include "BioCore/BioUnits.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+
+#include "BioCore/BioUnits.hpp"
 
 namespace BioCore {
 

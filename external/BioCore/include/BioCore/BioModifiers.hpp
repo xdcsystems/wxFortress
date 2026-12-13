@@ -16,14 +16,14 @@
 //     engine applies Rannacher smoothing on that step.
 #pragma once
 
-#include "BioCore/BioMath.hpp"
-#include "BioCore/BioSolvers.hpp"
-#include "BioCore/BioTypes.hpp"
-
 #include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
+
+#include "BioCore/BioMath.hpp"
+#include "BioCore/BioSolvers.hpp"
+#include "BioCore/BioTypes.hpp"
 
 namespace BioCore {
 

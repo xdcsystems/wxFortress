@@ -8,13 +8,13 @@
 //   * strict bounds checks on segment / synapse / neuron indices and per-record counts.
 #pragma once
 
-#include "BioCore/BioTypes.hpp"
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+
+#include "BioCore/BioTypes.hpp"
 
 namespace BioCore {
 namespace Bion {
@@ -122,7 +122,7 @@ inline void writeF64LE(uint8_t* p, double d) noexcept {
     writeU64LE(p, u);
 }
 
-enum class Status : int {
+enum class Status : int8_t {   // codes 0 .. -13
     Ok = 0,
     TooSmall = -1,
     TooLarge = -2,

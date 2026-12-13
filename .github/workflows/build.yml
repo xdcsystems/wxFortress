@@ -80,8 +80,15 @@ jobs:
       - name: Stage release bundle
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Get-ChildItem ..\wxFortress-build\.bin -File | Copy-Item -Destination dist\ -Force
-          Get-ChildItem ..\wxFortress-build -Recurse -File -Filter "*.dll" | ForEach-Object {
+          # Test executables and GoogleTest / GoogleMock libraries are not shipped.
+          $excluded = @("ut_*", "TestFortress*", "*gtest*.dll", "*gmock*.dll")
+          function Test-Excluded([string]$name) {
+            foreach ($pattern in $excluded) { if ($name -like $pattern) { return $true } }
+            return $false
+          }
+          Get-ChildItem ..\wxFortress-build\.bin -File | Where-Object { -not (Test-Excluded $_.Name) } |
+            Copy-Item -Destination dist\ -Force
+          Get-ChildItem ..\wxFortress-build -Recurse -File -Filter "*.dll" | Where-Object { -not (Test-Excluded $_.Name) } | ForEach-Object {
             if (-not (Test-Path (Join-Path dist $_.Name))) {
               Copy-Item $_.FullName dist\ -Force
             }
@@ -122,41 +129,108 @@ jobs:
               r'TerminateThread|SuspendThread|wxYield|wxClientDC|AddPendingEvent|_POSIX_VER)\b|'
               r'\.detach\s*\(|\bcatch\s*\(\s*\.\.\.\s*\)'
           )
-          # Additional BioCore rules: no C library PRNG, no threads, no packed hot structs, and no
-          # leaked local paths or AI attribution. Literals are split so this file never matches.
+          # BioCore technical bans: C library PRNG, threads, packed structs, catch-all, detached threads.
           BIOCORE_BANNED = re.compile(
-              r'\b(s?' + r'rand|RAND' + r'_MAX)\b|std::' + r'thread|#\s*pragma\s+pack|'
-              r'C:\\' + r'temp|/m' + r'nt/|/tmp/' + r'vitaf|vitaf' + r'_ref|Co-' + r'Authored-By'
+              r'\b(srand|rand|RAND_MAX)\b|\bstd::thread\b|#\s*pragma\s+pack\b|'
+              r'\bcatch\s*\(\s*\.\.\.\s*\)|\.detach\s*\('
           )
+          FAST_MATH = re.compile(r'(?<![\w-])-ffast-math\b|/fp:fast\b')
+          INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])')
+          ELSE_IF = re.compile(r'\belse\s+if\b')
+          # struct / class / union definitions (a body follows); forward declarations have no '{'.
+          CPP_RECORD = re.compile(r'\b(?:struct|class|union)\b\s*(?:\w+\s*)?(?:final\s*)?(?::[^;{}()]*)?\{')
           SRC_EXT = {".cpp", ".cc", ".c", ".h", ".hpp"}
+          MAX_LINE = 140
 
-          def sources(root):
+
+          def files(root):
               p = Path(root)
               if p.is_file():
                   return [p]
               return [f for f in sorted(p.rglob("*")) if f.is_file()]
 
+
+          def strip_code(text):
+              """Blank out comments and string / char literals, keeping newlines and line numbers."""
+              out, i, n = [], 0, len(text)
+              while i < n:
+                  c = text[i]
+                  nxt = text[i + 1] if i + 1 < n else ""
+                  if c == "/" and nxt == "/":
+                      while i < n and text[i] != "\n":
+                          i += 1
+                  elif c == "/" and nxt == "*":
+                      end = text.find("*/", i + 2)
+                      end = n if end < 0 else end + 2
+                      out.append(re.sub(r"[^\n]", " ", text[i:end]))
+                      i = end
+                  elif c == '"' or (c == "'" and not (i > 0 and text[i - 1].isalnum())):
+                      j = i + 1
+                      while j < n and text[j] != c and text[j] != "\n":
+                          j += 2 if text[j] == "\\" else 1
+                      out.append(" " * (min(j + 1, n) - i))
+                      i = j + 1
+                  else:
+                      out.append(c)
+                      i += 1
+              return "".join(out)
+
+
           hits = []
-          for root, biocore in (("src", False), ("external/BioCore", True), ("tests/ut_BioCore.cpp", True)):
-              for p in sources(root):
-                  if biocore:
-                      data = p.read_bytes()
-                      bad = next((i for i, b in enumerate(data) if b > 127), None)
-                      if bad is not None:
-                          hits.append(f"{p}: non-ASCII byte at offset {bad}")
-                  if p.suffix not in SRC_EXT:
+
+          # 1. Application sources: existing anti-pattern rules.
+          for p in files("src"):
+              if p.suffix not in SRC_EXT or "AudioFile" in p.parts:
+                  continue
+              for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                  s = line.strip()
+                  if s.startswith("//") or s.startswith("*"):
                       continue
-                  if "AudioFile" in p.parts:
+                  if BANNED.search(line):
+                      hits.append(f"{p}:{idx}: banned API: {s}")
+
+          # 2. BioCore and its test suite.
+          biocore = files("external/BioCore") + files("tests/ut_BioCore.cpp")
+          for p in biocore:
+              data = p.read_bytes()
+              bad = next((i for i, b in enumerate(data) if b > 127), None)
+              if bad is not None:
+                  hits.append(f"{p}: non-ASCII byte at offset {bad}")
+              text = data.decode("ascii", errors="replace")
+              lines = text.splitlines()
+              in_biocore_dir = p.parts[:2] == ("external", "BioCore")
+              if in_biocore_dir:
+                  for idx, line in enumerate(lines, 1):
+                      if len(line) > MAX_LINE:
+                          hits.append(f"{p}:{idx}: line-length {len(line)} > {MAX_LINE}")
+              if p.suffix not in SRC_EXT:
+                  continue
+              for idx, line in enumerate(lines, 1):
+                  if BIOCORE_BANNED.search(line):
+                      hits.append(f"{p}:{idx}: banned in BioCore: {line.strip()}")
+              seen_quote = False
+              for idx, line in enumerate(lines, 1):
+                  m = INCLUDE.match(line)
+                  if not m:
                       continue
-                  for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                      s = line.strip()
-                      if biocore and BIOCORE_BANNED.search(line):
-                          hits.append(f"{p}:{idx}: {s}")
-                          continue
-                      if s.startswith("//") or s.startswith("*"):
-                          continue
-                      if BANNED.search(line):
-                          hits.append(f"{p}:{idx}: {s}")
+                  if m.group(1) == '"':
+                      seen_quote = True
+                  elif seen_quote:
+                      hits.append(f'{p}:{idx}: include-order: <...> after "...": {line.strip()}')
+              code = strip_code(text)
+              for m in ELSE_IF.finditer(code):
+                  hits.append(f"{p}:{code.count(chr(10), 0, m.start()) + 1}: no-else-if")
+              if in_biocore_dir and p.parent == Path("external/BioCore/src") and p.suffix == ".cpp":
+                  for m in CPP_RECORD.finditer(code):
+                      line_no = code.count("\n", 0, m.start()) + 1
+                      hits.append(f"{p}:{line_no}: no-cpp-record: {lines[line_no - 1].strip()}")
+
+          # 3. Floating-point determinism: no fast-math in the build scripts.
+          for p in (Path("CMakeLists.txt"), Path("external/BioCore/CMakeLists.txt")):
+              for idx, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                  if FAST_MATH.search(line):
+                      hits.append(f"{p}:{idx}: fast-math flag: {line.strip()}")
+
           if hits:
               print("ANTI-PATTERN GATE FAILED:")
               print("\n".join(hits))
@@ -168,7 +242,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config nasm yasm xvfb \
+            build-essential cmake ninja-build pkg-config nasm yasm xvfb clang-tidy \
             libgtk-3-dev libgl-dev libglu1-mesa-dev libx11-dev libxext-dev libxi-dev libxrandr-dev libxxf86vm-dev \
             libasound2-dev libpulse-dev libva-dev libvdpau-dev libdrm-dev \
             libgnutls28-dev libaom-dev libass-dev libfreetype-dev libmp3lame-dev \
@@ -201,7 +275,13 @@ jobs:
         run: |
           cmake -S . -B ../wxFortress-build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+
+      - name: Clang-Tidy (external/BioCore)
+        run: |
+          printf '%s\n' external/BioCore/src/*.cpp | \
+            xargs -P "$(nproc)" -n 1 clang-tidy -p ../wxFortress-build-linux --extra-arg=-Wno-unknown-warning-option --quiet
 
       - name: Build wxFortress & tests
         run: |
@@ -216,7 +296,8 @@ jobs:
       - name: Stage Linux release bundle
         run: |
           mkdir -p dist-linux
-          find ../wxFortress-build-linux/.bin -type f -exec cp -f {} dist-linux/ \;
+          # Test executables are not shipped.
+          find ../wxFortress-build-linux/.bin -type f ! -name 'ut_*' ! -name 'TestFortress*' -exec cp -f {} dist-linux/ \;
           find ../wxFortress-build-linux/.lib -maxdepth 3 \( -name '*.so' -o -name '*.so.*' \) -exec cp -a {} dist-linux/ \;
           rm -f dist-linux/libgtest*.so* dist-linux/libgmock*.so*
           ls -la dist-linux

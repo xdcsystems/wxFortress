@@ -8,10 +8,10 @@
 //   4. never NALCN in the AIS; AIS Nav density clamped to [110, 300] channels/um^2.
 #pragma once
 
-#include "BioCore/BioTypes.hpp"
-
 #include <array>
 #include <cstdint>
+
+#include "BioCore/BioTypes.hpp"
 
 namespace BioCore {
 

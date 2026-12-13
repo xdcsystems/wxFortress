@@ -37,12 +37,26 @@
 //   DARPP32     : [0]=p-Thr34 [1]=p-Thr75 [2]=PP1 activity [3]=effective PKA [4]=Cdk5 [5]=calcineurin
 //   ECB_SYNTHESIS : [0]=eCB (uM)                 NB_CREB : [0]=pCREB fraction
 //   CONNEXIN_CX36 : [0]=gate [1]=unit g (nS) [2]=gate last applied to the synaptic weights
-#include "BioCore/BioModifiers.hpp"
-
 #include <cmath>
+
+#include "BioCore/BioModifiers.hpp"
+#include "BioModifiersDetail.hpp"
 
 namespace BioCore {
 namespace {
+
+using detail::BellTau;
+using detail::Boltz;
+using detail::CaSpec;
+using detail::Gate;
+using detail::KvSpec;
+using detail::MetabSpec;
+using detail::NavSpec;
+using detail::RecSpec;
+using detail::SegSignals;
+using detail::actInf;
+using detail::inactInf;
+using detail::tauBell;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -93,55 +107,6 @@ inline double clamp01(double x) noexcept { return (std::min)((std::max)(x, 0.0),
 // ---------------------------------------------------------------------------
 // Gating helpers
 // ---------------------------------------------------------------------------
-struct Boltz { double vh; double k; };
-struct BellTau { double vc; double w; double tmin; double tmax; };
-
-// tau(V) = tmin + (tmax - tmin) / cosh((V - vc) / w); constant when tmin == tmax.
-inline double tauBell(double V, const BellTau& b) noexcept {
-    if (b.tmax == b.tmin) return b.tmin;
-    const double e = bioExp((V - b.vc) / b.w);
-    return b.tmin + (b.tmax - b.tmin) * 2.0 / (e + 1.0 / e);
-}
-
-inline double actInf(double V, const Boltz& b) noexcept { return boltzmannAct(V, b.vh, b.k); }
-inline double inactInf(double V, const Boltz& b) noexcept { return boltzmannInact(V, b.vh, b.k); }
-
-inline void relaxAct(double& x, double V, const Boltz& b, const BellTau& t, double dt) noexcept {
-    x = rushLarsen(x, actInf(V, b), dt, tauBell(V, t));
-}
-inline void relaxInact(double& x, double V, const Boltz& b, const BellTau& t, double dt) noexcept {
-    x = rushLarsen(x, inactInf(V, b), dt, tauBell(V, t));
-}
-
-// Gate with an optional per-engine lookup table (see GateTable). The table reproduces the
-// exact Rush-Larsen update x += (x_inf - x) (1 - exp(-dt / tau)) with interpolated factors.
-struct Gate {
-    const GateTable* table = nullptr;
-    Boltz b;
-    BellTau t;
-    bool inact = false;
-    double dt = 0.0;
-
-    void relax(double& x, double V) const noexcept {
-        if (table != nullptr) {
-            const double pos = (V - kGateTableVmin_mV) * (1.0 / kGateTableStep_mV);
-            const double last = static_cast<double>(table->data.size() / 2 - 1);
-            if (pos >= 0.0 && pos < last) {
-                // pos is in [0, last): truncation equals floor without a libm call.
-                const std::size_t ip = static_cast<std::size_t>(pos);
-                const double f = pos - static_cast<double>(ip);
-                const double* q = table->data.data() + 2 * ip;
-                const double inf = q[0] + f * (q[2] - q[0]);
-                const double decay = q[1] + f * (q[3] - q[1]);
-                x += (inf - x) * decay;
-                return;
-            }
-        }
-        if (inact) relaxInact(x, V, b, t, dt);
-        else relaxAct(x, V, b, t, dt);
-    }
-};
-
 inline Gate makeGate(const KernelContext& c, const Boltz& b, const BellTau& t, bool inact) {
     Gate g;
     g.b = b;
@@ -246,7 +211,6 @@ inline double synWeight(const KernelContext& c, uint32_t mod) noexcept {
 // ===========================================================================
 // EXCITABILITY
 // ===========================================================================
-struct NavSpec { Boltz m; BellTau tm; Boltz h; BellTau th; double gamma_pS; };
 //                          m act            tau_m                 h inact           tau_h
 constexpr NavSpec kNav16{{-38.0, 6.0}, {-40.0, 20.0, 0.03, 0.15}, {-64.0, 6.0}, {-65.0, 25.0, 0.5, 8.0}, kGammaNav16_pS};
 constexpr NavSpec kNav12{{-30.0, 6.5}, {-35.0, 20.0, 0.04, 0.18}, {-60.0, 6.0}, {-62.0, 25.0, 0.6, 9.0}, kGammaNav12_pS};
@@ -268,11 +232,6 @@ void kNav12Fn(KernelContext& c, uint32_t b, uint32_t e) { navKernel(c, b, e, kNa
 void kNav11Fn(KernelContext& c, uint32_t b, uint32_t e) { navKernel(c, b, e, kNav11); }
 
 // Potassium channels with an activation gate (power mpow) and an optional inactivation gate.
-struct KvSpec {
-    Boltz m; BellTau tm; int mpow;
-    bool has_h; Boltz h; BellTau th;
-    double gamma_pS;
-};
 constexpr KvSpec kKv11{{-30.0, 9.0}, {-40.0, 25.0, 1.5, 8.0}, 4, false, {0.0, 1.0}, {0.0, 1.0, 1.0, 1.0}, kGammaKv11_pS};
 constexpr KvSpec kKv21{{5.0, 12.0}, {-10.0, 25.0, 6.0, 25.0}, 2, true, {-20.0, 8.0}, {0.0, 1.0, 1500.0, 1500.0}, kGammaKv21_pS};
 constexpr KvSpec kKv31{{10.0, 9.0}, {0.0, 25.0, 0.5, 3.0}, 1, false, {0.0, 1.0}, {0.0, 1.0, 1.0, 1.0}, kGammaKv31_pS};
@@ -406,7 +365,6 @@ void kHcn2Fn(KernelContext& c, uint32_t b, uint32_t e) {
 
 // Calcium channels: open = m^2 h h_CDI. Defect #6: h_CDI (state[5]) initialised to 1.0 and
 // relaxed towards 1 / (1 + Ca / Kd); the Ca2+ flux sign is handled by commitIonFlux.
-struct CaSpec { Boltz m; BellTau tm; Boltz h; BellTau th; double gamma_pS; double cdi_kd_mM; };
 constexpr CaSpec kCav13{{-38.0, 6.0}, {-40.0, 25.0, 2.0, 2.0}, {-52.0, 8.0}, {-60.0, 25.0, 100.0, 100.0}, kGammaCav13_pS, 0.003};
 constexpr CaSpec kCaL  {{-20.0, 6.0}, {-30.0, 25.0, 1.5, 1.5}, {-40.0, 8.0}, {-60.0, 25.0, 120.0, 120.0}, kGammaCaL_pS, 0.0005};
 constexpr CaSpec kCav21{{kCav21MVhalf_mV, kCav21MK_mV}, {0.0, 1.0, kCav21MTau_ms, kCav21MTau_ms},
@@ -702,7 +660,6 @@ void kAtpFn(KernelContext& c, uint32_t b, uint32_t e) {
 // SIGNALLING: ionotropic receptors
 // ===========================================================================
 // Two-state binding scheme dr/dt = a L (1 - r) - b r, integrated exactly for constant L.
-struct RecSpec { double alpha_per_mM_ms; double beta_per_ms; double gamma_pS; int nt; };
 constexpr RecSpec kAmpaSpec{1.1, 0.19, kGammaAmpa_pS, NT_GLUTAMATE};
 constexpr RecSpec kNmdaSpec{0.072, 0.0066, kGammaNmda_pS, NT_GLUTAMATE};
 constexpr RecSpec kNmda2bSpec{0.072, 0.0035, kGammaNmda_pS, NT_GLUTAMATE};
@@ -790,7 +747,6 @@ void kGabaaFn(KernelContext& c, uint32_t b, uint32_t e) {
 // ===========================================================================
 // SIGNALLING: metabotropic receptors (slow tier: activation) + GIRK coupling (fast tier)
 // ===========================================================================
-struct MetabSpec { int nt; double kd_mM; double tau_ms; };
 constexpr MetabSpec kD1Spec{NT_DOPAMINE, 0.001, 500.0};
 constexpr MetabSpec kD2Spec{NT_DOPAMINE, 0.0001, 500.0};
 constexpr MetabSpec k5ht1aSpec{NT_SEROTONIN, 0.0001, 500.0};
@@ -829,10 +785,6 @@ void kD2Fast(KernelContext& c, uint32_t b, uint32_t e) { girkFast(c, b, e); }
 void k5ht1aFast(KernelContext& c, uint32_t b, uint32_t e) { girkFast(c, b, e); }
 
 // Receptor/cascade signal scan over the modifiers of one segment.
-struct SegSignals {
-    double gs = 0.0, gi = 0.0, gq = 0.0;
-    double pka = 0.0, dag = 0.0, ip3 = 0.0, plc = 0.0;
-};
 inline SegSignals scanSegment(const KernelContext& c, uint32_t seg) noexcept {
     SegSignals r;
     for (uint32_t k = c.hot->mod_begin[seg]; k < c.hot->mod_end[seg]; ++k) {

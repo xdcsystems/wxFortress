@@ -18,9 +18,26 @@ if( NOT list_result EQUAL 0 )
     message( FATAL_ERROR "Listing tests of ${TEST_EXE} failed (exit code ${list_result})" )
 endif()
 
-# --gtest_list_tests prints "Suite." lines followed by "  TestName" lines.
-string( REGEX MATCHALL "(^|\n)  [^ \n]" selected_tests "${test_listing}" )
-list( LENGTH selected_tests selected_count )
+# --gtest_list_tests prints "Suite." lines followed by "  TestName" lines. Count only tests
+# that would run: skip DISABLED_ tests and every test of a DISABLED_ suite. CMake regexes
+# have no negative lookahead, so the listing is scanned line by line.
+string( REPLACE "\r" "" test_listing "${test_listing}" )
+string( REPLACE ";" "\\;" test_listing "${test_listing}" )
+string( REPLACE "\n" ";" listing_lines "${test_listing}" )
+set( selected_count 0 )
+set( in_disabled_suite FALSE )
+foreach( line IN LISTS listing_lines )
+    # Suite header: "Suite." (typed / parameterised suites add "  # TypeParam = ...").
+    if( line MATCHES "^DISABLED_[^.]+\\.( |$)" )
+        set( in_disabled_suite TRUE )
+    elseif( line MATCHES "^[^ ].*\\.( |$)" )
+        set( in_disabled_suite FALSE )
+    elseif( line MATCHES "^  DISABLED_" )
+        # disabled test: not counted
+    elseif( line MATCHES "^  [^ ]" AND NOT in_disabled_suite )
+        math( EXPR selected_count "${selected_count} + 1" )
+    endif()
+endforeach()
 if( selected_count EQUAL 0 )
     message( FATAL_ERROR "Filter '${GTEST_FILTER}' selects no test in ${TEST_EXE}" )
 endif()

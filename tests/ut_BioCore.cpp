@@ -1,17 +1,6 @@
 // ut_BioCore: GoogleTest suite for the BioCore biophysical engine (headless).
 // Covers the numerical core (BioMath), layouts (BioTypes), Hines / Scharfetter-Gummel
 // solvers (BioSolvers) and the multi-rate deterministic engine (BioEngine).
-#include "BioCore/BioEngine.hpp"
-#include "BioCore/BioMath.hpp"
-#include "BioCore/BioModifiers.hpp"
-#include "BioCore/BioSolvers.hpp"
-#include "BioCore/BioTypes.hpp"
-#include "BioCore/BioUnits.hpp"
-#include "BioCore/BionCodec.hpp"
-#include "BioCore/BioBlueprints.hpp"
-
-#include <gtest/gtest.h>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -20,10 +9,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <gtest/gtest.h>
 #include <limits>
 #include <set>
 #include <string>
 #include <vector>
+
+#include "BioCore/BioEngine.hpp"
+#include "BioCore/BioMath.hpp"
+#include "BioCore/BioModifiers.hpp"
+#include "BioCore/BioSolvers.hpp"
+#include "BioCore/BioTypes.hpp"
+#include "BioCore/BioUnits.hpp"
+#include "BioCore/BionCodec.hpp"
+#include "BioCore/BioBlueprints.hpp"
 
 using namespace BioCore;
 

@@ -1,10 +1,10 @@
 // BioCore - BioEngine.cpp: synchronous deterministic 3-rate engine.
-#include "BioCore/BioEngine.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
+
+#include "BioCore/BioEngine.hpp"
 
 namespace BioCore {
 

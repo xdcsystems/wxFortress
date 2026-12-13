@@ -14,17 +14,17 @@
 // The persistent fast_step_counter is never reset at game tick boundaries.
 #pragma once
 
-#include "BioCore/BioMath.hpp"
-#include "BioCore/BioModifiers.hpp"
-#include "BioCore/BioSolvers.hpp"
-#include "BioCore/BioTypes.hpp"
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 #include <string>
 #include <vector>
+
+#include "BioCore/BioMath.hpp"
+#include "BioCore/BioModifiers.hpp"
+#include "BioCore/BioSolvers.hpp"
+#include "BioCore/BioTypes.hpp"
 
 namespace BioCore {
 
@@ -208,8 +208,8 @@ private:
     BioRng rng_;
     AlignedBuffer<double> C_m_;   // pF, segment-indexed
     AlignedBuffer<double> sg_B_;       // per-edge Bernoulli terms: [Bp1 | Bm1 | Bp2 | Bm2] x n
-    AlignedBuffer<double> ghk_cache_;
-    GateTableCache gate_tables_;     // per-engine Rush-Larsen lookup tables (dt keyed)  // per-segment Bernoulli cache (kGhkCacheStride per segment)
+    AlignedBuffer<double> ghk_cache_;  // per-segment Bernoulli cache (kGhkCacheStride per segment)
+    GateTableCache gate_tables_;     // per-engine Rush-Larsen lookup tables (dt keyed)
     std::vector<CurrentStimulus> stimuli_;
     std::vector<uint8_t> stim_active_;
     std::vector<uint32_t> gap_synapses_;

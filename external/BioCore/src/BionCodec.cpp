@@ -4,10 +4,10 @@
 // Element strides come from the header file_sz_* fields (v10+). Nuclei are validated for size
 // only and skipped. All size / offset arithmetic is done in uint64_t and checked against the
 // real buffer size and kMaxFileBytes before any narrowing to size_t.
-#include "BioCore/BionCodec.hpp"
-
 #include <cmath>
 #include <utility>
+
+#include "BioCore/BionCodec.hpp"
 
 namespace BioCore {
 namespace Bion {

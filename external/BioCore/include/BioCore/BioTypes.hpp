@@ -4,8 +4,6 @@
 // Numeric identifiers match the .bion v14 wire format so that files remain portable.
 #pragma once
 
-#include "BioCore/BioUnits.hpp"
-
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -16,6 +14,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "BioCore/BioUnits.hpp"
 
 namespace BioCore {
 

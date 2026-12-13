@@ -24,6 +24,12 @@ set( BIOCORE_HEADERS
     include/BioCore/BioEngine.hpp
 )
 
+# Private record types of the .cpp files (kept out of include/BioCore).
+set( BIOCORE_PRIVATE_HEADERS
+    src/BioModifiersDetail.hpp
+    src/BioBlueprintsDetail.hpp
+)
+
 set( BIOCORE_SOURCES
     src/BionCodec.cpp
     src/BioSolvers.cpp
@@ -32,7 +38,7 @@ set( BIOCORE_SOURCES
     src/BioEngine.cpp
 )
 
-add_library( wxfortress_biocore STATIC ${BIOCORE_SOURCES} ${BIOCORE_HEADERS} )
+add_library( wxfortress_biocore STATIC ${BIOCORE_SOURCES} ${BIOCORE_HEADERS} ${BIOCORE_PRIVATE_HEADERS} )
 add_library( wxfortress::biocore ALIAS wxfortress_biocore )
 
 target_compile_features( wxfortress_biocore PUBLIC cxx_std_17 )
@@ -68,7 +74,7 @@ elseif( CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" )
     target_compile_options( wxfortress_biocore PRIVATE -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion )
 endif()
 
-source_group( TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${BIOCORE_SOURCES} ${BIOCORE_HEADERS} )
+source_group( TREE "${CMAKE_CURRENT_SOURCE_DIR}" FILES ${BIOCORE_SOURCES} ${BIOCORE_HEADERS} ${BIOCORE_PRIVATE_HEADERS} )
 
 # Standalone: library + ut_BioCore against the vendored googletest (headless containers).
 if( BIOCORE_STANDALONE )
