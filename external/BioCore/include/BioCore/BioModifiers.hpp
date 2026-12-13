@@ -80,6 +80,7 @@ struct KernelContext {
     std::vector<SegmentCold>* cold = nullptr;
     ModifierPoolCSR* mods = nullptr;
     SynapseHotCSR* syn = nullptr;
+    PlasticitySoA* plastic = nullptr;   // Stage 2 slow plasticity state (synapse hooks only)
     BioRng* rng = nullptr;
     BioConstants k{kFaraday, kGasConst, kTemp37K};
     Tier tier = Tier::Fast;
@@ -127,6 +128,9 @@ struct KernelContext {
 
 inline constexpr std::size_t kGhkCacheStride = 8;
 
+// ER Ca2+ store volume / cytosolic volume (SERCA, leak and IP3R move Ca2+ conservatively into it).
+inline constexpr double kErVolumeFraction = 0.1;
+
 using ModifierKernelFn = void (*)(KernelContext& ctx, uint32_t begin, uint32_t end);
 using SynapseKernelFn = void (*)(KernelContext& ctx);
 
@@ -134,7 +138,8 @@ struct ModifierKernelTable {
     std::array<ModifierKernelFn, kModTableSize> fast{};
     std::array<ModifierKernelFn, kModTableSize> medium{};
     std::array<ModifierKernelFn, kModTableSize> slow{};
-    SynapseKernelFn synapse_slow = nullptr;  // spine CaMKII / calcineurin / BCM plasticity
+    SynapseKernelFn synapse_slow = nullptr;    // spine CaMKII / calcineurin / BCM plasticity
+    SynapseKernelFn synapse_medium = nullptr;  // optional 0.5 ms synapse hook (Stage 2 eligibility inputs)
 };
 
 // Corrected mechanism constants (audited defects; values live in BioUnits.hpp).

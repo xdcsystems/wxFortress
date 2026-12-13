@@ -1,4 +1,12 @@
-// BioCore - BionCodec.hpp: strict little-endian .bion v14 binary codec.
+// BioCore - BionCodec.hpp: strict little-endian .bion v14 / v15 binary codec.
+//
+// v15 = the unchanged v14 image (header version field 15) followed by a trailing extension block
+// at the end of the v14 payload (off_nucleus + n_nuclei * sz_nucleus):
+//   u32 'BV15' | u32 meta size | BionV15Meta | u64 payload size | payload | u32 crc32c
+// where the crc32c (Castagnoli) covers every preceding byte of the file [0, total - 4). The
+// payload is the full f64 engine snapshot plus the Stage 2 plasticity / brain state; its layout
+// is pinned by kV15SchemaHash (FNV-1a of kV15SchemaDescriptor), which does not depend on the
+// dynamic synapse count, so pruning and sprouting never invalidate a save.
 //
 // Hardening rules (match and exceed the upstream loader fuzz harness):
 //   * explicit little-endian field readers, never reinterpret_cast of packed structs;
@@ -12,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "BioCore/BioTypes.hpp"
@@ -20,7 +29,8 @@ namespace BioCore {
 namespace Bion {
 
 inline constexpr uint32_t kMagic          = 0x42494F4Eu;  // bytes on disk: 4E 4F 49 42
-inline constexpr uint32_t kVersion        = 14u;
+inline constexpr uint32_t kVersion        = 14u;          // plain encode() output
+inline constexpr uint32_t kVersionV15     = 15u;          // v14 image + trailing extension block
 inline constexpr uint32_t kVersionMin     = 10u;          // size-described formats only
 inline constexpr uint64_t kMaxFileBytes   = 256ull * 1024ull * 1024ull;
 
@@ -31,6 +41,40 @@ inline constexpr uint64_t kNeuronSize          = 24u;
 inline constexpr uint64_t kIntraConnectionSize = 16u;
 inline constexpr uint64_t kSynapseSize         = 1568u;
 inline constexpr uint64_t kNucleusSize         = 500u;
+
+// v15 trailing extension block.
+inline constexpr uint32_t kV15ExtMagic        = 0x35315642u;  // bytes on disk: 42 56 31 35 ("BV15")
+inline constexpr uint64_t kV15MetaSize        = 88u;
+inline constexpr uint64_t kV15FixedOverhead   = 4u + 4u + kV15MetaSize + 8u + 4u;   // without payload
+inline constexpr uint32_t kV15FlagForceSmoothing = 0x1u;
+
+// Layout descriptor of the v15 extension (meta, then the payload sections in order). Any change
+// of the payload layout must change this text, and with it kV15SchemaHash.
+inline constexpr char kV15SchemaDescriptor[] =
+    "bion-v15;meta:u64 schema,u32 active_synapses,u32 max_synapses,f64 sim_time_ms,u64 fast_step_counter,"
+    "u64 medium_steps,u64 slow_steps,u64[4] rng,u32 flags,u32 reserved;"
+    "payload:u64 engine_bytes,engine-snapshot-v1{u32 magic,u32 version,u32 n_seg,u32 n_mod,u32 n_syn,u32 n_neuron,"
+    "f64 dt,f64 t,u64 fast,u64 game,u64 medium,u64 slow,u8 smooth,u64[4] rng,f64[seg] V,f64[seg*7] intra,"
+    "f64[seg*7] extra,f64[seg] I_const,f64[7] reservoir,f64[seg] I_buffer,"
+    "seg{f64 atp,f64 er_ca,f64 transcription,f64[15] intra_nt,f64[15] nt},"
+    "u8[mod] type,u32[mod] synapse,u32[mod] segment,f64[mod] density,f64[mod*8] state,u8[syn] type,u8[syn] nt,"
+    "u32[syn] pre,u32[syn] post,f64[syn]x21 weight..release_scale,u8[syn] enabled,u8[syn] was_active,"
+    "u32 spine_samples,u32 n_stim{u32,f64,f64,f64,u8},u32 slots{u32 n{u32,f64}},"
+    "plasticity{u8 enabled,f64[syn] w_init,f64[syn] w_late,f64[syn] dw_early,f64[syn] ecb_ltd,f64[syn] glu,"
+    "u8[syn] flags,u8[syn] weak,u32[n] soma,u32[n] spikes,f64[n] rate,f64[n] target,f64[n] cap,f64[n*n] coact}},"
+    "curator-v1{u32 magic,u64 seed,u64 ticks,u64 consolidations,u64 last_slow,u32 n_free_exc,u32[] free_exc,"
+    "u32 n_free_inh,u32[] free_inh,u8[24] above,u32[24] kick_left,f64[24] kick_p,u32[24] slow_spikes,f64 da,f64 ht,f64 ne,f64[4] total0,"
+    "f64 worst_err,result{u32,f64,f64,f64,u8,u8,u8,f64,u8,f64,f64,f64,f64}}";
+
+constexpr uint64_t fnv1a64(const char* s) noexcept {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (; *s != '\0'; ++s) {
+        h ^= static_cast<uint8_t>(*s);
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+inline constexpr uint64_t kV15SchemaHash = fnv1a64(kV15SchemaDescriptor);
 
 inline constexpr int kMaxModifiersPerSegment = 32;
 inline constexpr int kMaxPreAutoreceptors    = 8;
@@ -122,7 +166,7 @@ inline void writeF64LE(uint8_t* p, double d) noexcept {
     writeU64LE(p, u);
 }
 
-enum class Status : int8_t {   // codes 0 .. -13
+enum class Status : int8_t {   // codes 0 .. -16
     Ok = 0,
     TooSmall = -1,
     TooLarge = -2,
@@ -136,7 +180,10 @@ enum class Status : int8_t {   // codes 0 .. -13
     BadNeuron = -10,
     BadModifierCount = -11,
     NonFinite = -12,
-    BadModifierType = -13
+    BadModifierType = -13,
+    BadChecksum = -14,      // v15: crc32c mismatch
+    BadSchema = -15,        // v15: struct_schema_hash mismatch
+    BadExtension = -16      // v15: malformed extension block
 };
 
 struct ModifierRecord {
@@ -206,6 +253,19 @@ struct SynapseRecord {
     float bouton_Ca = 1e-4f, spine_Ca = 1e-4f, spine_camkii = 0.0f, spine_calcineurin = 0.0f;
 };
 
+// Fixed-size v15 metadata (kV15MetaSize bytes on disk).
+struct BionV15Meta {
+    uint64_t struct_schema_hash = kV15SchemaHash;
+    uint32_t active_synapses = 0;
+    uint32_t max_synapses = 0;
+    double sim_time_ms = 0.0;
+    uint64_t fast_step_counter = 0;
+    uint64_t medium_steps = 0;
+    uint64_t slow_steps = 0;
+    std::array<uint64_t, 4> rng{};   // BioRng s[4]
+    uint32_t flags = 0;               // kV15Flag* bits (force_smoothing_)
+};
+
 struct BionDocument {
     uint32_t version = kVersion;
     uint8_t mode = 0;
@@ -218,6 +278,9 @@ struct BionDocument {
     std::vector<IntraConnectionRecord> connections;
     std::vector<SynapseRecord> synapses;
     uint32_t num_nuclei = 0;  // nuclei are skipped (not used by Stage 1)
+    // v15 only (version == kVersionV15): metadata and the opaque snapshot payload.
+    BionV15Meta v15{};
+    std::vector<uint8_t> v15_payload;
 };
 
 // Decode a complete in-memory .bion image. On failure `out` is left empty.
@@ -229,9 +292,27 @@ Status validate(const BionDocument& doc);
 
 // Encode as .bion v14 (nuclei are not written). Nothing is clamped or dropped: a document that
 // does not fit the format is rejected with the matching status and `out` is left empty.
+// A document with version == kVersionV15 is written as the v14 image with header version 15
+// followed by the trailing extension block (meta, payload, crc32c).
 Status encode(const BionDocument& doc, std::vector<uint8_t>& out);
 
 const char* statusName(Status s) noexcept;
+
+// CRC-32C (Castagnoli, reflected polynomial 0x82F63B78), as used by the v15 trailer.
+uint32_t crc32c(const uint8_t* data, std::size_t size) noexcept;
+
+// ---- Files (implemented in BionCodec.cpp with the platform calls) -------------------------------
+// Reads a whole file of at most kMaxFileBytes bytes.
+bool readFileBytes(const std::string& path, std::vector<uint8_t>& out);
+// Atomic replace with backup. Win32: write <path>.tmp, fflush, _commit, fclose, CopyFileW(<path>,
+// <path>.bak) when <path> exists, MoveFileExW(<path>.tmp, <path>, REPLACE_EXISTING | WRITE_THROUGH).
+// POSIX: write <path>.tmp, fflush, fsync, fclose, copy <path> to <path>.bak (fsync), rename(<path>.tmp,
+// <path>), fsync(directory). There is never a moment without a valid <path> once one exists.
+bool writeFileAtomic(const std::string& path, const std::vector<uint8_t>& bytes);
+bool fileExists(const std::string& path);
+// Renames `from` to `to`, replacing `to` (used to quarantine a corrupt file).
+bool replaceFile(const std::string& from, const std::string& to);
+bool removeFile(const std::string& path);
 
 } // namespace Bion
 } // namespace BioCore

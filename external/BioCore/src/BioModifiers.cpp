@@ -95,7 +95,6 @@ constexpr double kKcc2Ref_mM2 = kRestIntraK * kRestIntraCl;  // normalises the d
 
 constexpr double kSercaKd_mM = 0.00027;
 constexpr double kSercaKcat_per_s = 30.0;
-constexpr double kErVolumeFraction = 0.1;      // ER volume / cytosolic volume
 constexpr double kErCaRest_mM = 0.4;
 
 constexpr double kBufferKd_mM = 0.0005;
