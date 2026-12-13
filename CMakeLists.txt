@@ -60,7 +60,7 @@ endif()
 
 set( TODO ON CACHE BOOL "Enable compiletime TODO messages" )
 
-option( WXFORTRESS_ENABLE_BIOCORE "Integrate BioCore living AI Curator into wxFortress" OFF )
+option( WXFORTRESS_ENABLE_BIOCORE "Integrate BioCore living AI Curator into wxFortress" ON )
 
 set( RESOURCE_INSTALL_DIR "" CACHE PATH "Path to install resources to (leave empty for running uninstalled)" )
 
@@ -188,10 +188,12 @@ target_link_libraries(
     FFmpeg::FFmpeg
 )
 
-# BioCore living AI Curator (opt-in). external/BioCore itself is always built (ut_BioCore).
+# BioCore living AI Curator (enabled by default; pass -DWXFORTRESS_ENABLE_BIOCORE=OFF to disable).
+# external/BioCore itself is always built (ut_BioCore).
 if( WXFORTRESS_ENABLE_BIOCORE )
+    find_package( Threads REQUIRED )
     target_compile_definitions( ${PROJECT_NAME} PRIVATE WXFORTRESS_ENABLE_BIOCORE=1 )
-    target_link_libraries( ${PROJECT_NAME} wxfortress_biocore )
+    target_link_libraries( ${PROJECT_NAME} wxfortress_biocore Threads::Threads )
 endif()
 if( UNIX )
     set_target_properties( ${PROJECT_NAME} PROPERTIES

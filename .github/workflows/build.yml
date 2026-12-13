@@ -384,11 +384,11 @@ jobs:
             dist-deb/*.deb
           retention-days: 14
 
-      # Opt-in BioCore Curator build, after the OFF release bundle and .deb were staged and uploaded
-      # (reuses the already-built wxWidgets / FFmpeg / OpenAL / GLEW / BioCore objects).
-      - name: Verify -DWXFORTRESS_ENABLE_BIOCORE=ON build & non-shader tests
+      # Backwards-compatibility stub build (-DWXFORTRESS_ENABLE_BIOCORE=OFF), after the ON release
+      # bundle and .deb were staged and uploaded (reuses already-built submodules).
+      - name: Verify -DWXFORTRESS_ENABLE_BIOCORE=OFF build & non-shader tests
         run: |
-          cmake -B ../wxFortress-build-linux -DWXFORTRESS_ENABLE_BIOCORE=ON
+          cmake -B ../wxFortress-build-linux -DWXFORTRESS_ENABLE_BIOCORE=OFF
           xvfb-run -a cmake --build ../wxFortress-build-linux --target wxFortress ut_Fortress -j
           (cd ../wxFortress-build-linux/.bin && xvfb-run -a ./ut_Fortress --gtest_filter=TestFortress.App_Creation:TestFortress.Tools_*:TestFortress.Frame_Creation)
 

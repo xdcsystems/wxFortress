@@ -200,3 +200,68 @@ TEST( MusicGainTest, ResonanceScaleAttenuatesNormalGameplayWithoutOverridingDuck
     st.inHelpMusic = true;
     EXPECT_FLOAT_EQ( MusicGain::computeTargetMusicGain( st, cfg ), cfg.helpGain );
 }
+
+TEST( MusicGainTest, VoiceDuckLowersGameplayAndVictoryThenRecovers )
+{
+    const MusicGain::MusicGainConfig cfg {};
+
+    // Gameplay music: a voice line ducks like any other temporary duck.
+    MusicGain::MusicGainState st {};
+    st.voiceDuckRemaining = 0.3;
+    EXPECT_FLOAT_EQ( MusicGain::computeTargetMusicGain( st, cfg ), cfg.duckedGain );
+
+    // Victory music: the voice duck applies too (pause ducking does not, see above).
+    MusicGain::MusicGainState v {};
+    v.inVictoryMusic = true;
+    v.currentGain = cfg.duckedGain;
+    v.voiceDuckRemaining = 0.25;
+    EXPECT_FLOAT_EQ( MusicGain::computeTargetMusicGain( v, cfg ), cfg.duckedGain );
+    EXPECT_TRUE( MusicGain::isMusicGainTransitioning( v, cfg ) );
+
+    // Held at duckedGain while the voice speaks ...
+    EXPECT_FALSE( MusicGain::stepMusicGain( v, 0.1, cfg ) );
+    EXPECT_FALSE( MusicGain::stepMusicGain( v, 0.1, cfg ) );
+    EXPECT_FLOAT_EQ( v.currentGain, cfg.duckedGain );
+    EXPECT_NEAR( v.voiceDuckRemaining, 0.05, 1e-9 );
+
+    // ... then slews smoothly back up to victoryGain once it expires.
+    EXPECT_TRUE( MusicGain::stepMusicGain( v, 0.1, cfg ) );
+    EXPECT_DOUBLE_EQ( v.voiceDuckRemaining, 0.0 );
+    EXPECT_GT( v.currentGain, cfg.duckedGain );
+    EXPECT_LE( v.currentGain - cfg.duckedGain, cfg.slewPerSec * 0.1f + 1e-6f );
+    for ( int i = 0; i < 20; ++i )
+        MusicGain::stepMusicGain( v, 0.1, cfg );
+    EXPECT_FLOAT_EQ( v.currentGain, cfg.victoryGain );
+    EXPECT_FALSE( MusicGain::isMusicGainTransitioning( v, cfg ) );
+
+    // Help music is never ducked by a voice; mute still wins.
+    MusicGain::MusicGainState h {};
+    h.inHelpMusic = true;
+    h.voiceDuckRemaining = 1.0;
+    EXPECT_FLOAT_EQ( MusicGain::computeTargetMusicGain( h, cfg ), cfg.helpGain );
+    h.muted = true;
+    EXPECT_FLOAT_EQ( MusicGain::computeTargetMusicGain( h, cfg ), 0.0f );
+
+    // Pause ducking alone still leaves victory music at victoryGain.
+    MusicGain::MusicGainState p {};
+    p.inVictoryMusic = true;
+    p.ducked = true;
+    EXPECT_FLOAT_EQ( MusicGain::computeTargetMusicGain( p, cfg ), cfg.victoryGain );
+}
+
+TEST( MusicGainTest, NonFiniteVoiceDuckNeverTrapsTransitioning )
+{
+    const MusicGain::MusicGainConfig cfg {};
+    for ( const double bad : { std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity() } )
+    {
+        MusicGain::MusicGainState st {};
+        st.inVictoryMusic = true;
+        st.currentGain = cfg.victoryGain;
+        st.voiceDuckRemaining = bad;
+        EXPECT_FLOAT_EQ( MusicGain::computeTargetMusicGain( st, cfg ), cfg.victoryGain );
+        EXPECT_FALSE( MusicGain::isMusicGainTransitioning( st, cfg ) );
+        MusicGain::stepMusicGain( st, 0.1, cfg );
+        EXPECT_DOUBLE_EQ( st.voiceDuckRemaining, 0.0 );
+        EXPECT_FALSE( MusicGain::isMusicGainTransitioning( st, cfg ) );
+    }
+}

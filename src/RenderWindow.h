@@ -135,7 +135,8 @@ class RenderWindow final : public wxGLCanvas
         unsigned char m_countDown { 0 };
         unsigned short m_currentLevel { 1 };
 
-        // BioCore Curator (opt-in build flag; a no-op stub otherwise). Worker joined in stop().
+        // BioCore Curator (enabled by default; pass -DWXFORTRESS_ENABLE_BIOCORE=OFF for a no-op stub).
+        // Worker joined in stop().
         BioCurator::BioCuratorBridge m_bioCurator;
         BioCurator::CuratorAdvice m_curatorAdvice {};
         double m_curatorAccumSec { 0.0 };

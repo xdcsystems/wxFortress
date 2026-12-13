@@ -31,6 +31,8 @@ extern "C" {
 
 namespace
 {
+    constexpr float kCuratorVoiceGain = 0.85f;
+
     struct MemBufferReader
     {
         const uint8_t* data { nullptr };
@@ -120,10 +122,24 @@ SoundManager::~SoundManager()
 {
     // clean up our resources!
     stopMusic();
+    stopCuratorVoice();
     cleanSources();
 
     if ( m_musicSource != 0 )
         alec( alDeleteSources( 1, &m_musicSource ) );
+    if ( m_voiceSource != 0 )
+    {
+        alec( alDeleteSources( 1, &m_voiceSource ) );
+        m_voiceSource = 0;
+    }
+    for ( ALuint& buf : m_voiceBuffers )
+    {
+        if ( buf != 0 )
+        {
+            alec( alDeleteBuffers( 1, &buf ) );
+            buf = 0;
+        }
+    }
 
     for ( ALuint& buf : m_musicBuffers )
     {
@@ -201,7 +217,7 @@ int SoundManager::loadBuffer( AudioFile<float>& soundFile, const std::string& na
     return 0;
 }
 
-int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer )
+int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer, double* outDurationSec )
 {
     if ( !buffer )
         return -1;
@@ -213,7 +229,7 @@ int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer )
     }
     catch ( const std::exception& e )
     {
-        std::cerr << "Failed to read music resource " << name << ": " << e.what() << std::endl;
+        std::cerr << "Failed to read OGG resource " << name << ": " << e.what() << std::endl;
         return -1;
     }
 
@@ -221,7 +237,7 @@ int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer )
         return -1;
 
     auto fail = [ &name ]() -> int {
-        std::cerr << "Failed to decode OGG music resource: " << name << std::endl;
+        std::cerr << "Failed to decode OGG resource: " << name << std::endl;
         return -1;
     };
 
@@ -367,6 +383,8 @@ int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer )
         pcm.data(),
         static_cast<ALsizei>( pcm.size() * sizeof( int16_t ) ),
         kTargetRate ) );
+    if ( outDurationSec )
+        *outDurationSec = static_cast<double>( pcm.size() ) / static_cast<double>( kTargetRate * kTargetChannels );
     return 0;
 }
 
@@ -408,6 +426,14 @@ int SoundManager::init()
         alec( alSourcei( m_musicSource, AL_LOOPING, AL_TRUE ) );
         alec( alSourcei( m_musicSource, AL_SOURCE_RELATIVE, AL_TRUE ) );
         alec( alSource3f( m_musicSource, AL_POSITION, 0.f, 0.f, 0.f ) );
+
+        // Dedicated Curator voice source (clips are decoded lazily on first use)
+        alec( alGenSources( 1, &m_voiceSource ) );
+        alec( alSourcef( m_voiceSource, AL_PITCH, 1.f ) );
+        alec( alSourcef( m_voiceSource, AL_GAIN, kCuratorVoiceGain ) );
+        alec( alSourcei( m_voiceSource, AL_LOOPING, AL_FALSE ) );
+        alec( alSourcei( m_voiceSource, AL_SOURCE_RELATIVE, AL_TRUE ) );
+        alec( alSource3f( m_voiceSource, AL_POSITION, 0.f, 0.f, 0.f ) );
     } );
     return 0;
 }
@@ -419,7 +445,7 @@ ALuint SoundManager::getFreeStereoSource() const
     {
         const size_t idx = ( m_nextStereoSource + i ) % kSfxSourceCount;
         const ALuint source = m_stereoSource[ idx ];
-        if ( source == 0 || source == m_launchSource )
+        if ( source == 0 || source == m_launchSource || source == m_fanfareSource )
             continue;
         alec( alGetSourcei( source, AL_SOURCE_STATE, &sourceState ) );
         if ( sourceState == AL_PLAYING )
@@ -440,6 +466,14 @@ void SoundManager::cleanSources()
         alSourceStop( source );
         alSourcei( source, AL_BUFFER, 0 );
     }
+    if ( m_voiceSource != 0 )
+    {
+        alSourceStop( m_voiceSource );
+        alSourcei( m_voiceSource, AL_BUFFER, 0 );
+    }
+    m_launchSource = 0;
+    m_fanfareSource = 0;
+    m_voiceGate.cancelPending();
 }
 
 ALuint SoundManager::playStereoSource( ALuint buffer, float gain, float pitch )
@@ -454,7 +488,7 @@ ALuint SoundManager::playStereoSource( ALuint buffer, float gain, float pitch )
         {
             const size_t idx = ( m_nextStereoSource + i ) % kSfxSourceCount;
             const ALuint candidate = m_stereoSource[ idx ];
-            if ( candidate != 0 && candidate != m_launchSource )
+            if ( candidate != 0 && candidate != m_launchSource && candidate != m_fanfareSource )
             {
                 source = candidate;
                 m_nextStereoSource = ( idx + 1 ) % kSfxSourceCount;
@@ -527,6 +561,7 @@ void SoundManager::playMusic( unsigned short level )
 
 void SoundManager::playHelpMusic()
 {
+    stopCuratorVoice();
     if ( m_musicSource == 0 )
         return;
 
@@ -597,6 +632,19 @@ void SoundManager::duckMusicTemporarily( double durationSec )
     }
 }
 
+void SoundManager::duckMusicForVoice( double durationSec )
+{
+    if ( !std::isfinite( durationSec ) || durationSec <= 0.0 )
+        return;
+    if ( !( m_musicGain.voiceDuckRemaining >= durationSec ) )
+        m_musicGain.voiceDuckRemaining = durationSec;
+
+    // Drop immediately (gameplay and victory music; help music is never ducked)
+    const MusicGain::MusicGainConfig cfg {};
+    if ( !m_musicGain.muted && !m_musicGain.inHelpMusic && m_musicGain.currentGain > cfg.duckedGain )
+        applyMusicGain( cfg.duckedGain );
+}
+
 void SoundManager::toggleMusicMute()
 {
     m_musicGain.muted = !m_musicGain.muted;
@@ -605,8 +653,25 @@ void SoundManager::toggleMusicMute()
 
 void SoundManager::updateMusic( double dtSec )
 {
+    // Voice gate first: deferred voices (breach, stage verdict) fire even with music muted / stopped.
+    m_voiceGate.step( dtSec );
+    if ( m_voiceGate.hasPending && m_voiceSource != 0 )
+    {
+        CuratorVoiceId id = CuratorVoiceId::Count;
+        if ( m_voiceGate.popReadyPending( isCuratorVoicePlaying(), isBlockingSfxPlaying(), id ) )
+            startCuratorVoiceNow( id );
+    }
+
     if ( !m_musicPlaying || m_musicSource == 0 )
+    {
+        // No music to step: still let a voice duck run out, so a later track does not start ducked.
+        double& voiceDuck = m_musicGain.voiceDuckRemaining;
+        if ( !std::isfinite( voiceDuck ) )
+            voiceDuck = 0.0;
+        if ( MathUtil::isPositiveFinite( dtSec ) && voiceDuck > 0.0 )
+            voiceDuck = ( std::max )( 0.0, voiceDuck - ( std::min )( dtSec, MusicGain::MusicGainConfig {}.maxDtSec ) );
         return;
+    }
 
     if ( MusicGain::stepMusicGain( m_musicGain, dtSec ) )
         applyMusicGain( m_musicGain.currentGain );
@@ -642,24 +707,31 @@ void SoundManager::playPong( float pitch )
 
 void SoundManager::playSiren()
 {
+    stopCuratorVoice();
     duckMusicTemporarily( 2.1 );
     m_launchSource = playStereoSource( sfxBuffer( SfxId::Launch ), 0.5f );
 }
 
 void SoundManager::playCountdown()
 {
+    stopCuratorVoice();
     duckMusicTemporarily( 1.1 );
     m_launchSource = playStereoSource( sfxBuffer( SfxId::Countdown ), 0.5f );
 }
 
-bool SoundManager::isLaunchAudioPlaying() const
+bool SoundManager::isSourcePlaying( ALuint source ) const
 {
-    if ( m_launchSource == 0 )
+    if ( source == 0 )
         return false;
 
     ALint sourceState( 0 );
-    alec( alGetSourcei( m_launchSource, AL_SOURCE_STATE, &sourceState ) );
+    alec( alGetSourcei( source, AL_SOURCE_STATE, &sourceState ) );
     return sourceState == AL_PLAYING;
+}
+
+bool SoundManager::isLaunchAudioPlaying() const
+{
+    return isSourcePlaying( m_launchSource );
 }
 
 void SoundManager::stopLaunchAudio()
@@ -673,14 +745,16 @@ void SoundManager::stopLaunchAudio()
 
 void SoundManager::playLevelComplete()
 {
+    stopCuratorVoice();
     duckMusicTemporarily( 5.2 );
-    playStereoSource( sfxBuffer( SfxId::LevelComplete ), 0.5f );
+    m_fanfareSource = playStereoSource( sfxBuffer( SfxId::LevelComplete ), 0.5f );
 }
 
 void SoundManager::playBallLost()
 {
+    stopCuratorVoice();
     duckMusicTemporarily( 3.4 );
-    playStereoSource( sfxBuffer( SfxId::BallLost ) );
+    m_fanfareSource = playStereoSource( sfxBuffer( SfxId::BallLost ) );
 }
 
 void SoundManager::playCharShow()
@@ -701,4 +775,65 @@ void SoundManager::playProtocolActivate( bool isRisky )
 void SoundManager::playMagRelease()
 {
     playStereoSource( sfxBuffer( SfxId::Ping ), 0.55f, 1.18f );
+}
+
+bool SoundManager::isCuratorVoicePlaying() const
+{
+    return isSourcePlaying( m_voiceSource );
+}
+
+bool SoundManager::isBlockingSfxPlaying() const
+{
+    return isSourcePlaying( m_launchSource ) || isSourcePlaying( m_fanfareSource );
+}
+
+void SoundManager::playCuratorVoice( CuratorVoiceId id )
+{
+    if ( m_voiceSource == 0 || !CuratorVoice::isValid( id ) || m_voiceLoadFailed[ CuratorVoice::indexOf( id ) ] )
+        return;
+
+    const CuratorVoice::Decision decision = m_voiceGate.request( id, isCuratorVoicePlaying(), isBlockingSfxPlaying() );
+    if ( decision == CuratorVoice::Decision::PlayNow )
+        startCuratorVoiceNow( id );
+}
+
+void SoundManager::startCuratorVoiceNow( CuratorVoiceId id )
+{
+    if ( m_voiceSource == 0 || !CuratorVoice::isValid( id ) )
+        return;
+    const size_t idx = CuratorVoice::indexOf( id );
+    if ( m_voiceLoadFailed[ idx ] )
+        return;
+
+    // Lazy decode on first use; a missing / broken clip is skipped silently from then on.
+    if ( m_voiceBuffers[ idx ] == 0 &&
+         loadOggBuffer( CuratorVoice::specFor( id ).filename, &m_voiceBuffers[ idx ], &m_voiceDurationsSec[ idx ] ) != 0 )
+    {
+        m_voiceBuffers[ idx ] = 0;
+        m_voiceLoadFailed[ idx ] = true;
+        return;
+    }
+
+    alec( alSourceStop( m_voiceSource ) );
+    alec( alSourcei( m_voiceSource, AL_BUFFER, static_cast<ALint>( m_voiceBuffers[ idx ] ) ) );
+    alec( alSourcef( m_voiceSource, AL_GAIN, kCuratorVoiceGain ) );
+    alec( alSourcePlay( m_voiceSource ) );
+
+    // Duck for the clip plus a short tail (the longest clip, stage_recalibrate, is 7.26 s).
+    const double duckSec = ( m_voiceDurationsSec[ idx ] > 0.0 )
+        ? std::clamp( m_voiceDurationsSec[ idx ] + 0.25, 1.2, 8.0 )
+        : 2.5;
+    duckMusicForVoice( duckSec );
+}
+
+void SoundManager::stopCuratorVoice()
+{
+    m_voiceGate.cancelPending();
+    if ( m_voiceSource != 0 )
+    {
+        alec( alSourceStop( m_voiceSource ) );
+        alec( alSourcei( m_voiceSource, AL_BUFFER, 0 ) );
+    }
+    // No voice left to duck for: let the music recover smoothly.
+    m_musicGain.voiceDuckRemaining = 0.0;
 }

@@ -9,6 +9,7 @@
 #include <AL/al.h>
 #include <AL/alc.h>
 #include "Common/defs.h"
+#include "CuratorVoice.hpp"
 #include "MusicGain.hpp"
 
 #if defined( _DEBUG ) && SKIP_AL_CHECKS == 0
@@ -30,6 +31,8 @@
 
 template <class T>
 class AudioFile;
+
+using CuratorVoiceId = CuratorVoice::Id;
 
 class SoundManager final : private NonCopyable
 {
@@ -57,6 +60,14 @@ class SoundManager final : private NonCopyable
         void playProtocolActivate( bool isRisky );
         void playMagRelease();
 
+        // Curator voice announcements (dedicated non-looping source, lazily decoded OGG clips,
+        // priority / cooldown gate in CuratorVoice.hpp). A missing clip is skipped silently.
+        void playCuratorVoice( CuratorVoiceId id );
+        void stopCuratorVoice();
+        bool isCuratorVoicePlaying() const;
+        // Launch siren, countdown, level fanfare or breach jingle: voices wait or are dropped.
+        bool isBlockingSfxPlaying() const;
+
         // Background music (OpenAL looping + smooth ducking/mute)
         void playMusic( unsigned short level );
         void playHelpMusic();
@@ -65,6 +76,8 @@ class SoundManager final : private NonCopyable
         void setMusicDucked( bool ducked );
         void setResonanceDuckScale( float scale );
         void duckMusicTemporarily( double durationSec );
+        // Ducks gameplay AND victory music while a Curator voice line speaks.
+        void duckMusicForVoice( double durationSec );
         void toggleMusicMute();
         bool isMusicMuted() const { return m_musicGain.muted; }
         bool isMusicGainTransitioning() const
@@ -75,7 +88,9 @@ class SoundManager final : private NonCopyable
 
     private:
         int loadBuffer( AudioFile<float>& soundFile, const std::string& name, ALuint* buffer );
-        int loadOggBuffer( const std::string& name, ALuint* buffer );
+        int loadOggBuffer( const std::string& name, ALuint* buffer, double* outDurationSec = nullptr );
+        bool isSourcePlaying( ALuint source ) const;
+        void startCuratorVoiceNow( CuratorVoiceId id );
         ALuint getFreeStereoSource() const;
         void cleanSources();
         ALuint playStereoSource( ALuint buffer, float gain = 1.f, float pitch = 1.f );
@@ -131,6 +146,15 @@ class SoundManager final : private NonCopyable
         ALuint m_stereoSource[ kSfxSourceCount ] {};
         mutable size_t m_nextStereoSource { 0 };
         ALuint m_launchSource { 0 };
+        // LevelComplete.wav / BallLost.wav: never stolen mid-playback, seen by isBlockingSfxPlaying().
+        ALuint m_fanfareSource { 0 };
+
+        // Curator voice channel
+        ALuint m_voiceSource { 0 };
+        std::array<ALuint, CuratorVoice::kCount> m_voiceBuffers {};
+        std::array<double, CuratorVoice::kCount> m_voiceDurationsSec {};
+        std::array<bool, CuratorVoice::kCount> m_voiceLoadFailed {};
+        CuratorVoice::GateState m_voiceGate {};
 
         ALuint m_musicSource { 0 };
         std::array<ALuint, kMusicTrackCount> m_musicBuffers {};

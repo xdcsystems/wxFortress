@@ -615,3 +615,58 @@ TEST(BioCoreStage2Polish, QuarantineFailure_FallsBackToBackup) {
     fs::remove_all(fs::path(path + ".corrupt"), ec);
     removeBrainFiles(path);
 }
+
+// ------------------------------------------------------------------------------------------------
+// Bare file name (--biocore-brain brain.bion): saved next to the current working directory and
+// reloaded from there, with the CWD restored afterwards.
+// ------------------------------------------------------------------------------------------------
+namespace {
+
+class ScopedCurrentDir {
+public:
+    explicit ScopedCurrentDir(const std::filesystem::path& dir) : saved_(std::filesystem::current_path()) {
+        std::filesystem::current_path(dir);
+    }
+    ~ScopedCurrentDir() {
+        std::error_code ec;
+        std::filesystem::current_path(saved_, ec);
+    }
+    ScopedCurrentDir(const ScopedCurrentDir&) = delete;
+    ScopedCurrentDir& operator=(const ScopedCurrentDir&) = delete;
+
+private:
+    std::filesystem::path saved_;
+};
+
+}  // namespace
+
+TEST(BioCuratorBridge, BareFileName_SavesAndReloadsInCurrentDir) {
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::path(testing::TempDir()) / "wxf_curator_bare_cwd";
+    std::filesystem::remove_all(dir, ec);
+    ASSERT_TRUE(std::filesystem::create_directories(dir, ec)) << ec.message();
+    const std::string name = "bare_smoke.bion";
+    {
+        ScopedCurrentDir cwd(dir);
+        BridgeConfig cfg{};
+        cfg.brainPath = name;   // no directory part
+        {
+            BioCuratorBridge b;
+            ASSERT_TRUE(b.openForTest(cfg));
+            EXPECT_EQ(b.loadStatus(), BrainLoadStatus::ResetToDefault);
+            EXPECT_TRUE(b.stepForTest(calmInput(), 50.0).active);
+            ASSERT_TRUE(b.consolidateForTest(true));
+            EXPECT_EQ(b.completedSaves(), 1u);
+            b.stop();
+        }
+        EXPECT_TRUE(std::filesystem::exists(dir / name));
+        BioCore::LoadStatus st = BioCore::LoadStatus::ResetToDefault;
+        EXPECT_GE(savedTickCount(name, st), 1u);
+        EXPECT_EQ(st, BioCore::LoadStatus::LoadedV15);
+        BioCuratorBridge again;
+        ASSERT_TRUE(again.openForTest(cfg));
+        EXPECT_EQ(again.loadStatus(), BrainLoadStatus::LoadedV15);
+        again.stop();
+    }
+    std::filesystem::remove_all(dir, ec);
+}
