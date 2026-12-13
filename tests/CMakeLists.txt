@@ -28,7 +28,34 @@ if( TARGET GTest::gtest_main )
     list( APPEND WXFORTRESS_TEST_COMMANDS COMMAND $<TARGET_FILE:ut_BallPhysics> )
 endif()
 
-# 2. Full GoogleTest/GoogleMock integration suite (ut_Fortress)
+# 2. BioCore biophysical engine suite (headless, zero wx/GL/FFmpeg dependencies)
+if( TARGET GTest::gtest_main AND TARGET wxfortress_biocore )
+    include( GoogleTest )
+    add_executable( ut_BioCore ut_BioCore.cpp )
+    target_compile_features( ut_BioCore PRIVATE cxx_std_17 )
+    target_link_libraries( ut_BioCore PRIVATE wxfortress_biocore GTest::gtest_main )
+    gtest_discover_tests( ut_BioCore DISCOVERY_MODE PRE_TEST )
+    list( APPEND WXFORTRESS_TEST_TARGETS ut_BioCore )
+    # Functional and biophysical checks only; the timing benchmark runs in run_perf below.
+    list( APPEND WXFORTRESS_TEST_COMMANDS COMMAND $<TARGET_FILE:ut_BioCore> --gtest_filter=-Perf.* )
+
+    # Timing benchmark (Perf.*), not part of the default build: an absolute ceiling in ms
+    # depends on the machine. Ceiling: 250 ms on 64-bit, 1000 ms on 32-bit x86 Release
+    # builds; BIOCORE_PERF_CEILING_MS overrides it (0 = report only).
+    add_custom_target(
+        run_perf
+        COMMAND ${CMAKE_COMMAND} -DTEST_EXE=$<TARGET_FILE:ut_BioCore> -DGTEST_FILTER=Perf.*
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/RunGTestRequireMatch.cmake"
+        DEPENDS ut_BioCore
+        WORKING_DIRECTORY $<TARGET_FILE_DIR:ut_BioCore>
+        COMMENT "Running the BioCore timing benchmark (ut_BioCore Perf.*)"
+        USES_TERMINAL
+        VERBATIM
+    )
+    add_dependencies( run_perf ut_BioCore )
+endif()
+
+# 3. Full GoogleTest/GoogleMock integration suite (ut_Fortress)
 if( TARGET GTest::gtest AND TARGET GTest::gmock )
     include( GoogleTest )
 
@@ -106,14 +133,18 @@ if( TARGET GTest::gtest AND TARGET GTest::gmock )
     endif()
 endif()
 
-# Run ALL GoogleTest suites automatically on every default build
+# Run ALL GoogleTest suites automatically on every default build (ut_BioCore without Perf.*).
+# USES_TERMINAL gives the tests the console; the dependency on the main executable makes
+# them start only after it is built, so they do not share the CPU with its compilation.
 if( WXFORTRESS_TEST_TARGETS )
     add_custom_target(
         run_tests ALL
         ${WXFORTRESS_TEST_COMMANDS}
         DEPENDS ${WXFORTRESS_TEST_TARGETS}
         WORKING_DIRECTORY $<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>
-        COMMENT "Running ALL GoogleTest suites (ut_BallPhysics + ut_Fortress)"
+        COMMENT "Running ALL GoogleTest suites (ut_BallPhysics + ut_BioCore + ut_Fortress)"
         USES_TERMINAL
+        VERBATIM
     )
+    add_dependencies( run_tests ${WXFORTRESS_TEST_TARGETS} ${CMAKE_PROJECT_NAME} )
 endif()

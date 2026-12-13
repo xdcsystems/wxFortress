@@ -8,6 +8,10 @@ include(ExternalLibraries)
 
 ## External Libs
 
+# BioCore: in-tree biophysical core (normal tracked directory, not a submodule).
+# Zero wxWidgets / OpenGL / FFmpeg dependencies.
+add_subdirectory_with_folder("BioCore" BioCore)
+
 # glm
 add_subdirectory(glm)
 

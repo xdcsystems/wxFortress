@@ -11,10 +11,10 @@ A lightweight, cross-platform Arkanoid-style desktop game built with **C++17**, 
 
 ## Key Features & Architecture
 
-- **Analytical Swept-Circle Physics (`src/Shapes/BallPhysics.hpp`)**: Continuous collision detection (CCD) for walls, bricks, and paddle edges — eliminates tunneling at high ball speeds, resolves exact corner/seam bounces, and runs deterministically on the UI loop without async data races.
+- **Analytical Swept-Circle Physics (`src/Shapes/BallPhysics.hpp`)**: Continuous collision detection (CCD) for walls, bricks, and paddle edges -- eliminates tunneling at high ball speeds, resolves exact corner/seam bounces, and runs deterministically on the UI loop without async data races.
 - **Hardware-Accelerated Video Playback (`src/Video/`, `src/Renderer/VideoRenderer.*`)**: Plays the intro sequence (`wxFortress.vid`) using FFmpeg with **DXVA2** on Windows and **VAAPI/VDPAU** on Linux, rendering YUV420P/NV12 frames via OpenGL fragment shaders. Includes automatic DPB Level 4.1 validation for legacy ATI/AMD UVD/UVD+ GPUs with clean software fallback.
 - **Self-Contained Vendored Dependencies**: All third-party libraries are pinned as Git submodules or vendored archives in `external/` for reproducible, offline-safe builds that do not break on upstream API deprecations.
-- **Automated GoogleTest Verification**: Both `ut_BallPhysics` (10 analytical physics & 100k-tick endurance tests) and `ut_Fortress` (9 wxWidgets/OpenGL/GLEW integration tests) are wired into the CMake build (`run_tests` target) and run automatically.
+- **Automated GoogleTest Verification**: `ut_BallPhysics` (10 analytical physics & 100k-tick endurance tests), `ut_Fortress` (9 wxWidgets/OpenGL/GLEW integration tests) and `ut_BioCore` (70 headless BioCore tests: 69 functional/biophysical tests run by `run_tests`, plus the `Perf.*` timing benchmark in the separate `run_perf` target; 2 further opt-in 60-minute soak tests) are wired into the CMake build and the functional suites run automatically (`run_tests` target).
 
 ### Vendored Dependencies
 
@@ -26,6 +26,7 @@ A lightweight, cross-platform Arkanoid-style desktop game built with **C++17**, 
 | **OpenAL Soft** | `external/openal-soft` | 3D/stereo audio playback & mixing |
 | **FFmpeg 4.x** | `external/ffmpeg` | H.264/AAC demuxing & hardware/software decoding |
 | **GoogleTest / GoogleMock** | `external/googletest` | Automated unit & integration test suites |
+| **BioCore** (in-tree) | `external/BioCore` | Multi-compartment biophysical AI core (static library `wxfortress_biocore`, no wx/GL/FFmpeg dependencies) |
 
 ---
 
@@ -53,10 +54,10 @@ cd wxFortress
 
 > If `external/googletest` was not initialized during clone, CMake automatically runs `git submodule update --init -- external/googletest` during configuration.
 
-### Windows (WinLibs i686 / MinGW32 + Ninja — Recommended & CI-Verified)
+### Windows (WinLibs i686 / MinGW32 + Ninja -- Recommended & CI-Verified)
 
 1. Install [WinLibs i686 (GCC 16.2.0 UCRT + CMake + Ninja)](https://github.com/brechtsanders/winlibs_mingw/releases) and add `mingw32\bin` to `PATH`.
-2. Configure and build (builds `wxFortress.exe`, copies runtime DLLs/resources to `.bin/`, and runs all 19 GoogleTest checks automatically):
+2. Configure and build (builds `wxFortress.exe`, copies runtime DLLs/resources to `.bin/`, and runs the default GoogleTest checks of `ut_BallPhysics`, `ut_Fortress` and `ut_BioCore` automatically):
 
 ```powershell
 cmake -S . -B ..\wxFortress-build -G Ninja `
@@ -85,7 +86,7 @@ cd ..\wxFortress-build\.bin
 .\build-all.bat Debug vs   # Force Visual Studio Win32 Debug build
 ```
 
-### Linux (Ubuntu / Debian — Vendored Submodules)
+### Linux (Ubuntu / Debian -- Vendored Submodules)
 
 1. Install OS-level build tools and headers required to build vendored `wxWidgets`, `openal-soft`, and `FFmpeg 4.3`:
 
@@ -128,6 +129,8 @@ Every default build (`cmake --build <build-dir> -j`) executes the `run_tests` ta
 - **`ut_BallPhysics`** (10 GoogleTest cases): diagonal & face reflections, paddle edge & side-graze handling, simultaneous corner hits, brick seam hits, anti-tunneling at 1200 px/s, NaN safety, bounded paddle acceleration, and a 100,000-tick endurance simulation.
 - **`ut_Fortress`** (9 GoogleTest/GoogleMock cases): `wxApp` lifecycle, resource archive loading (`wxFortress.dat`), `wxFrame`/`wxGLCanvas` creation, GLEW/OpenGL initialization, `SpriteRenderer`, `Brick`, and `Ball` creation. (In headless CI environments without a GL 2.0+ GPU, `run_tests` automatically filters to the non-shader integration subset.)
 
+- **`ut_BioCore`** (70 GoogleTest cases, headless: 69 functional/biophysical cases in `run_tests` plus 1 timing benchmark `Perf.*` in `run_perf`; and 2 opt-in `DISABLED_LongStability_60Min_*` soak tests): BioCore numerical core (GHK / Bernoulli / Rush-Larsen oracles, the portable SSE2 exp/expm1 used on 32-bit x86 checked to <= 2 ULP), Hines tree solvers, Scharfetter-Gummel molar ion transport (conservation and Boltzmann steady state), Crank-Nicolson convergence, the 120 Hz Bresenham pacer, synaptic release with delay, one regression test per audited defect (D01-D14), the Stage 0 scenarios G0-G5, 10 s stability of a 4-compartment neuron and a 16-neuron E/I circuit, closed-system conservation with spikes and synapses, the `.bion` v14 codec (exact round trip and every error code), all 11 cleaned cell blueprints, bit-exact determinism and an active-network benchmark (64 neurons / 224 segments / 752 synapses). The benchmark depends on the machine's speed, so it is not part of the default build: run it with `cmake --build <build-dir> --target run_perf` (regression ceiling 250 ms on 64-bit and 1000 ms on 32-bit x86 Release builds, overridable with `BIOCORE_PERF_CEILING_MS`, 0 = report only; CI runs it on both platforms). BioCore can also be built standalone without wxWidgets: `cmake -S external/BioCore -B <dir>`.
+
 You can also invoke tests via CTest:
 
 ```bash
@@ -140,3 +143,25 @@ ctest --test-dir <build-dir> --output-on-failure
 
 - **Victory Screen Music (`resources/sounds/music_victory.ogg`)**: Seamless 73 s loop adapted from [*I Can't Stop*](https://archive.org/details/punch-deck-icant-stop) by **Punch Deck**, licensed under [CC-BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 - **F1 Laboratory Ambience (`resources/sounds/music_lab_help.ogg`)**: 36 s seamless laboratory soundscape built from CC0 recordings ([C-V Assembly Line Manufacturing](https://freesound.org/people/C-V/packs/29686/), [SSE Library Ambience](https://archive.org/details/SSE_Library_AMBIENCE), [SSE Library Sci-Fi](https://archive.org/details/SSE_Library_SCIFI), [Red Library Communications](https://archive.org/details/Red_Library_Communications)).
+
+---
+
+## BioCore Attribution
+
+The biophysical core in `external/BioCore/` adapts the architecture, channel / receptor
+equations and calibrated neuron blueprints of **Vitaly A. Feshin's MindCopy** project
+([mindcopy.ru](http://mindcopy.ru),
+[BioNeuronCore](https://github.com/vitaf/BioNeuronCore),
+[BioNeuronStudio](https://github.com/vitaf/BioNeuronStudio)), used with the author's consent.
+The selected code was re-implemented, translated and bug-fixed for wxFortress.
+The upstream repositories are proprietary Source-Available (ALL RIGHTS RESERVED): free for
+non-commercial, research and educational use; commercial use requires a separate agreement
+with the author.
+
+**License scope of the adapted library:** the adapted library itself (`external/BioCore/`,
+the `wxfortress_biocore` static library) and every build that links `wxfortress_biocore`
+(including `wxFortress` and `ut_BioCore` when they link it) inherit the MindCopy terms: they
+may be used for non-commercial, research and educational purposes only. Any commercial use of
+`external/BioCore/` or of such builds requires a separate agreement with Vitaly A. Feshin.
+The permissive license of the rest of wxFortress does not extend to `external/BioCore/`.
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
