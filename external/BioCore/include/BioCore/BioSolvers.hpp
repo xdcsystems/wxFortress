@@ -1,0 +1,166 @@
+// BioCore - BioSolvers.hpp: O(N) Hines (1984) tree solvers.
+//   * Crank-Nicolson / Rannacher (2 x Backward-Euler half steps) cable voltage update with
+//     the membrane linearised as I(V) ~ I0 + G (V - V_lin), G >= 0 (GHK tangent conductance).
+//   * Implicit Backward-Euler Scharfetter-Gummel axial ion transport in molar form:
+//       Vol_i (c_i^{n+1} - c_i^n) + dt * sum_j J_{i->j}(c^{n+1}) = 0
+//     whose matrix is a column-diagonally-dominant M-matrix (positivity, exact conservation).
+//   * commitIonFlux(): the single route by which transmembrane currents move ions.
+#pragma once
+
+#include "BioCore/BioMath.hpp"
+#include "BioCore/BioTypes.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace BioCore {
+
+// ---------------------------------------------------------------------------
+// Transmembrane ion flux commit (fixes audited defects #8 and #9 structurally).
+// I_pA is the outward-positive partial current carried by an ion of valence z over dt.
+// The intracellular pool loses n = I * dt * 1e3 / (z F) [mM*um^3]; the extracellular
+// shell (vol_extra = vol * kExtraVolumeRatio) gains exactly the same amount, so
+// vol * c_in + vol_extra * c_out is conserved bit-for-bit up to rounding.
+// The valence divisor is applied here once (z = +2 for Ca2+), never by callers.
+// ---------------------------------------------------------------------------
+inline double ionAmountFromCharge(double I_pA, int z, double dt_ms, double F) noexcept {
+    return I_pA * dt_ms * kFcToAmountScale / (static_cast<double>(z) * F);
+}
+
+inline void commitIonFlux(double I_pA, int z, double dt_ms, double F,
+                          double vol_in_inv, double vol_extra_inv,
+                          double& c_in, double& c_out) noexcept {
+    if (z == 0) return;
+    const double n = ionAmountFromCharge(I_pA, z, dt_ms, F);
+    c_in  -= n * vol_in_inv;
+    c_out += n * vol_extra_inv;
+}
+
+inline void commitIonFlux(SegmentHotSoA& hot, std::size_t seg, int ion, double I_pA,
+                          double dt_ms, double F) noexcept {
+    const double vin_inv = hot.vol_inv[seg];
+    const double vex = hot.vol_extra[seg];
+    const double vex_inv = vex > 0.0 ? 1.0 / vex : 0.0;
+    commitIonFlux(I_pA, kIonValence[static_cast<std::size_t>(ion)], dt_ms, F, vin_inv, vex_inv,
+                  hot.intra(seg, ion), hot.extra(seg, ion));
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers
+// ---------------------------------------------------------------------------
+struct SegmentGeometry {
+    double area_um2 = 0.0;
+    double vol_um3 = 0.0;
+    double half_length_um = 0.0;
+    double cross_section_um2 = 0.0;
+};
+
+// length == 0 (or soma with length <= 2r) -> sphere of radius r; otherwise a cylinder.
+SegmentGeometry computeGeometry(uint8_t segment_type, double length_um, double radius_um) noexcept;
+
+// Axial conductance (nS) between two adjacent compartments: series of two half-cylinders.
+double axialConductance_nS(const SegmentGeometry& a, const SegmentGeometry& b, double Ra_OhmCm) noexcept;
+
+// Effective diffusion geometry A/L (um) between two adjacent compartments.
+double diffusionGeometry_um(const SegmentGeometry& a, const SegmentGeometry& b) noexcept;
+
+// ---------------------------------------------------------------------------
+// Tree topology in Hines order: for every position i, parent[i] < i or parent[i] == -1.
+// Several trees (neurons / components) may be concatenated.
+// ---------------------------------------------------------------------------
+struct IntraEdge {
+    uint32_t a = 0;
+    uint32_t b = 0;
+    bool is_intracellular = true;
+};
+
+struct LoopEdge {
+    uint32_t a = 0;        // segment index
+    uint32_t b = 0;        // segment index
+    double g_nS = 0.0;
+    double geom_um = 0.0;
+};
+
+struct HinesTopology {
+    std::size_t n = 0;
+    std::vector<uint32_t> order;        // position -> segment
+    std::vector<uint32_t> pos_of;       // segment -> position
+    std::vector<int32_t>  parent;       // position -> parent position, -1 for a root
+    std::vector<double>   g_parent;     // nS, axial conductance to parent
+    std::vector<double>   geom_parent;  // um, diffusion geometry to parent
+    std::vector<double>   g_sum;        // nS, sum of tree axial conductances per position
+    std::vector<uint32_t> roots;        // root positions
+    std::vector<LoopEdge> loop_edges;   // non-tree intracellular edges, integrated explicitly
+};
+
+// Build the Hines ordering. Components are rooted at their lowest-index soma (or lowest index).
+// Returns false (and fills *error) on out-of-range or self-loop edges.
+bool buildHinesTopology(const std::vector<SegmentGeometry>& geom,
+                        const std::vector<uint8_t>& segment_type,
+                        const std::vector<IntraEdge>& edges,
+                        double Ra_OhmCm,
+                        HinesTopology& out,
+                        std::string* error);
+
+struct HinesWorkspace {
+    AlignedBuffer<double> diag;
+    AlignedBuffer<double> rhs;
+    AlignedBuffer<double> a_up;    // matrix entry (i, parent[i])
+    AlignedBuffer<double> a_down;  // matrix entry (parent[i], i)
+    AlignedBuffer<double> v_half;  // segment-indexed scratch
+    AlignedBuffer<double> v_tmp;   // segment-indexed scratch
+
+    void resize(std::size_t n) {
+        diag.assign(n, 0.0);
+        rhs.assign(n, 0.0);
+        a_up.assign(n, 0.0);
+        a_down.assign(n, 0.0);
+        v_half.assign(n, 0.0);
+        v_tmp.assign(n, 0.0);
+    }
+};
+
+// Symmetric tree system with off-diagonals -g_par[i]. Solution overwrites rhs.
+void hinesSolveSymmetric(std::size_t n, const int32_t* parent, const double* g_par,
+                         double* diag, double* rhs) noexcept;
+
+// General (non-symmetric) tree system: entry (i, p) = a_up[i], entry (p, i) = a_down[i].
+// Solution overwrites rhs.
+void hinesSolveGeneral(std::size_t n, const int32_t* parent, const double* a_up,
+                       const double* a_down, double* diag, double* rhs) noexcept;
+
+enum class VoltageScheme : uint8_t {
+    CrankNicolson = 0,          // BE half step to t^{n+1/2}, then V^{n+1} = 2 V^{n+1/2} - V^n
+    RannacherBackwardEuler = 1  // two BE half steps (L-stable smoothing at discontinuities)
+};
+
+struct VoltageStepInput {
+    const double* C_m_pF = nullptr;  // segment-indexed
+    const double* I0_pA = nullptr;   // outward membrane current at V_lin (includes explicit gap/loop terms)
+    const double* G_nS = nullptr;    // tangent conductance, >= 0
+    const double* I_ext_pA = nullptr;// injected current (inward positive)
+    double dt_ms = 0.0;
+    VoltageScheme scheme = VoltageScheme::CrankNicolson;
+};
+
+// Advance V (segment-indexed, in/out) by one step.
+void hinesVoltageStep(const HinesTopology& topo, HinesWorkspace& ws,
+                      const VoltageStepInput& in, double* V) noexcept;
+
+// One Backward-Euler step of size h with linearisation point V_lin; V_start -> V_out.
+void hinesVoltageBackwardEuler(const HinesTopology& topo, HinesWorkspace& ws,
+                               const VoltageStepInput& in, double h_ms,
+                               const double* V_start, const double* V_lin,
+                               double* V_out) noexcept;
+
+// Implicit Backward-Euler Scharfetter-Gummel axial transport for one ion species.
+// conc is segment-major with the given stride/offset (SegmentHotSoA::intra_ions layout).
+void sgMolarTransportBE(const HinesTopology& topo, HinesWorkspace& ws,
+                        int z, double D_um2_per_ms, const BioConstants& k,
+                        const double* V_seg, const double* vol_seg,
+                        double* conc, std::size_t stride, std::size_t offset,
+                        double dt_ms) noexcept;
+
+} // namespace BioCore

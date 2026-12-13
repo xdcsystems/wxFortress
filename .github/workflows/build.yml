@@ -69,7 +69,7 @@ jobs:
 
       - name: Build wxFortress & tests
         run: |
-          cmake --build ..\wxFortress-build --target wxFortress ut_BallPhysics ut_Fortress run_tests -j
+          cmake --build ..\wxFortress-build --target wxFortress ut_BallPhysics ut_Fortress ut_BioCore run_tests -j
 
       - name: Stage release bundle
         run: |
@@ -176,7 +176,7 @@ jobs:
 
       - name: Build wxFortress & tests
         run: |
-          xvfb-run -a cmake --build ../wxFortress-build-linux --target wxFortress ut_BallPhysics ut_Fortress run_tests -j
+          xvfb-run -a cmake --build ../wxFortress-build-linux --target wxFortress ut_BallPhysics ut_Fortress ut_BioCore run_tests -j
 
       - name: Stage Linux release bundle
         run: |

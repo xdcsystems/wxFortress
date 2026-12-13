@@ -28,7 +28,18 @@ if( TARGET GTest::gtest_main )
     list( APPEND WXFORTRESS_TEST_COMMANDS COMMAND $<TARGET_FILE:ut_BallPhysics> )
 endif()
 
-# 2. Full GoogleTest/GoogleMock integration suite (ut_Fortress)
+# 2. BioCore biophysical engine suite (headless, zero wx/GL/FFmpeg dependencies)
+if( TARGET GTest::gtest_main AND TARGET wxfortress_biocore )
+    include( GoogleTest )
+    add_executable( ut_BioCore ut_BioCore.cpp )
+    target_compile_features( ut_BioCore PRIVATE cxx_std_17 )
+    target_link_libraries( ut_BioCore PRIVATE wxfortress_biocore GTest::gtest_main )
+    gtest_discover_tests( ut_BioCore DISCOVERY_MODE PRE_TEST )
+    list( APPEND WXFORTRESS_TEST_TARGETS ut_BioCore )
+    list( APPEND WXFORTRESS_TEST_COMMANDS COMMAND $<TARGET_FILE:ut_BioCore> )
+endif()
+
+# 3. Full GoogleTest/GoogleMock integration suite (ut_Fortress)
 if( TARGET GTest::gtest AND TARGET GTest::gmock )
     include( GoogleTest )
 
@@ -113,7 +124,7 @@ if( WXFORTRESS_TEST_TARGETS )
         ${WXFORTRESS_TEST_COMMANDS}
         DEPENDS ${WXFORTRESS_TEST_TARGETS}
         WORKING_DIRECTORY $<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>
-        COMMENT "Running ALL GoogleTest suites (ut_BallPhysics + ut_Fortress)"
+        COMMENT "Running ALL GoogleTest suites (ut_BallPhysics + ut_BioCore + ut_Fortress)"
         USES_TERMINAL
     )
 endif()
