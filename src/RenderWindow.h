@@ -6,6 +6,7 @@
 #include <wx/glcanvas.h>
 
 #include "Common/FramePacer.hpp"
+#include "Shapes/BioCuratorBridge.hpp"
 #include "Shapes/Resonance.hpp"
 #include "Shapes/StageDirector.hpp"
 
@@ -95,6 +96,8 @@ class RenderWindow final : public wxGLCanvas
         void configureSwapAndPacing();
         bool waitForVBlank();
         void resetSimulationTiming();
+        void startBioCurator();
+        void tickBioCurator( double dtSec );
 
         // Private data
         std::unique_ptr<wxGLContext> m_context;
@@ -131,6 +134,12 @@ class RenderWindow final : public wxGLCanvas
         std::chrono::steady_clock::time_point m_lastLaunchTime {};
         unsigned char m_countDown { 0 };
         unsigned short m_currentLevel { 1 };
+
+        // BioCore Curator (opt-in build flag; a no-op stub otherwise). Worker joined in stop().
+        BioCurator::BioCuratorBridge m_bioCurator;
+        BioCurator::CuratorAdvice m_curatorAdvice {};
+        double m_curatorAccumSec { 0.0 };
+        bool m_curatorRoundRewardPending { false };
 
         State m_state { State::PLAY };
         State m_prevState { State::NEWROUND };

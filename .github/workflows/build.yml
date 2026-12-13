@@ -69,7 +69,7 @@ jobs:
 
       - name: Build wxFortress & tests
         run: |
-          cmake --build ..\wxFortress-build --target wxFortress ut_BallPhysics ut_Fortress ut_BioCore run_tests -j
+          cmake --build ..\wxFortress-build --target wxFortress ut_BallPhysics ut_Fortress ut_BioCore ut_BioCoreCurator run_tests -j
 
       # BioCore timing benchmark (ut_BioCore Perf.*), kept out of run_tests. Default ceiling for
       # 32-bit x86 Release builds: 1000 ms (guards against 32-bit performance regressions).
@@ -118,7 +118,7 @@ jobs:
           submodules: recursive
           fetch-depth: 0
 
-      - name: Static anti-pattern gate (src/, external/BioCore/, tests/ut_BioCore.cpp)
+      - name: Static anti-pattern gate (src/, external/BioCore/, tests/ut_BioCore*.cpp)
         run: |
           python3 - << 'PY'
           import re, sys
@@ -190,7 +190,12 @@ jobs:
                       hits.append(f"{p}:{idx}: banned API: {s}")
 
           # 2. BioCore and its test suite.
-          biocore = files("external/BioCore") + files("tests/ut_BioCore.cpp")
+          biocore = (
+              files("external/BioCore")
+              + files("tests/ut_BioCore.cpp")
+              + files("tests/ut_BioCoreStage2.cpp")
+              + files("tests/ut_BioCoreCurator.cpp")
+          )
           for p in biocore:
               data = p.read_bytes()
               bad = next((i for i, b in enumerate(data) if b > 127), None)
@@ -285,7 +290,7 @@ jobs:
 
       - name: Build wxFortress & tests
         run: |
-          xvfb-run -a cmake --build ../wxFortress-build-linux --target wxFortress ut_BallPhysics ut_Fortress ut_BioCore run_tests -j
+          xvfb-run -a cmake --build ../wxFortress-build-linux --target wxFortress ut_BallPhysics ut_Fortress ut_BioCore ut_BioCoreCurator run_tests -j
 
       # BioCore timing benchmark (ut_BioCore Perf.*), kept out of run_tests. Default ceiling for
       # 64-bit Release builds: 250 ms.
@@ -378,6 +383,14 @@ jobs:
             dist-linux/
             dist-deb/*.deb
           retention-days: 14
+
+      # Opt-in BioCore Curator build, after the OFF release bundle and .deb were staged and uploaded
+      # (reuses the already-built wxWidgets / FFmpeg / OpenAL / GLEW / BioCore objects).
+      - name: Verify -DWXFORTRESS_ENABLE_BIOCORE=ON build & non-shader tests
+        run: |
+          cmake -B ../wxFortress-build-linux -DWXFORTRESS_ENABLE_BIOCORE=ON
+          xvfb-run -a cmake --build ../wxFortress-build-linux --target wxFortress ut_Fortress -j
+          (cd ../wxFortress-build-linux/.bin && xvfb-run -a ./ut_Fortress --gtest_filter=TestFortress.App_Creation:TestFortress.Tools_*:TestFortress.Frame_Creation)
 
   publish-release:
     needs: [ build-win32, build-linux ]

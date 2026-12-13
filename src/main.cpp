@@ -51,6 +51,21 @@ bool App::OnInit()
             std::cout << "wxFortress " << WXFORTRESS_VERSION_STRING << std::endl;
             return false;
         }
+        if ( arg == "--robot" )
+        {
+            m_robotRequested = true;
+        }
+        else if ( arg == "--no-biocore" )
+        {
+            m_noBioCore = true;
+        }
+        else if ( arg == "--biocore-brain" )
+        {
+            if ( i + 1 < argc )
+                m_bioCoreBrainPath = argv[ ++i ];
+            else
+                std::cerr << "wxFortress: --biocore-brain requires a path" << std::endl;
+        }
     }
 
     try

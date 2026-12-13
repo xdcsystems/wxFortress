@@ -10,6 +10,11 @@
 #include <algorithm>
 #include <string>
 
+#if defined( WXFORTRESS_ENABLE_BIOCORE ) && WXFORTRESS_ENABLE_BIOCORE && !defined( WXFORTRESS_TESTING )
+    #include <wx/filename.h>
+    #include <wx/stdpaths.h>
+#endif
+
 #include <GL/glew.h>
 
 #if defined( _WIN32 )
@@ -21,6 +26,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
+#include "App.h"
 #include "Common/defs.h"
 #include "Common/Timer.h"
 #include "Common/Tools.h"
@@ -106,6 +112,7 @@ RenderWindow::RenderWindow(
 
 RenderWindow::~RenderWindow()
 {
+    m_bioCurator.stop();
     ensureContextCurrent();
     if ( m_mediaManager )
         m_mediaManager->reset();
@@ -225,6 +232,47 @@ void RenderWindow::init()
     m_overlay = std::make_shared<Overlay>( m_spriteRenderer );
 
     m_soundManager->init();
+
+    startBioCurator();
+}
+
+void RenderWindow::startBioCurator()
+{
+    // Unit tests (WXFORTRESS_TESTING) never spawn the worker nor touch the user's data directory.
+#if defined( WXFORTRESS_ENABLE_BIOCORE ) && WXFORTRESS_ENABLE_BIOCORE && !defined( WXFORTRESS_TESTING )
+    const App& app = wxGetApp();
+    if ( app.isBioCoreDisabled() || m_bioCurator.isRunning() )
+        return;
+
+    wxString path = app.bioCoreBrainPath();
+    if ( path.empty() )
+        path = wxFileName( wxStandardPaths::Get().GetUserLocalDataDir(), "curator_brain.bion" ).GetFullPath();
+
+    BioCurator::BridgeConfig cfg {};
+    const wxFileName target( path );
+    if ( target.DirExists() || wxFileName::Mkdir( target.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
+        cfg.brainPath = std::string( path.utf8_str() );
+    m_bioCurator.start( cfg );
+#endif
+}
+
+// ~5 Hz exchange with the Curator worker, driven by accumulated game time while running.
+void RenderWindow::tickBioCurator( double dtSec )
+{
+    if ( !m_shapesManager || !m_bioCurator.isRunning() || !( dtSec > 0.0 ) )
+        return;
+    m_curatorAccumSec += dtSec;
+    if ( m_curatorAccumSec < BioCurator::kTickPeriodMs / 1000.0 )
+        return;
+    m_curatorAccumSec = 0.0;
+
+    BioCurator::InputSnapshot in = m_shapesManager->curatorSnapshot();
+    in.recordGapNorm = ( m_hiScore > 0u && m_currentScore < m_hiScore )
+        ? static_cast<double>( m_hiScore - m_currentScore ) / static_cast<double>( m_hiScore )
+        : 0.0;
+    m_bioCurator.publishInput( in );
+    m_curatorAdvice = m_bioCurator.pollAdvice();
+    m_shapesManager->setCuratorAdvice( m_curatorAdvice );
 }
 
 void RenderWindow::playIntro()
@@ -238,6 +286,9 @@ void RenderWindow::loadLevel( unsigned short level )
     try
     {
         m_shapesManager->loadLevel( level, m_stage );
+        if ( m_curatorRoundRewardPending )
+            m_bioCurator.raiseFlags( BioCurator::CURATOR_FLAG_REWARD );
+        m_curatorRoundRewardPending = false;
         m_currentLevel = level;
         m_newRecordInRound = false;
         m_roundFinishedAwaitingNext = false;
@@ -257,6 +308,7 @@ void RenderWindow::loadLevel( unsigned short level )
     }
     catch ( const stage_complete_exception& )
     {
+        m_curatorRoundRewardPending = false;
         QueueEvent( new wxCommandEvent( wxEVT_STAGE_FINISHED ) );
     }
 }
@@ -370,6 +422,10 @@ void RenderWindow::stop()
         m_soundManager->stopLaunchAudio();
         m_soundManager->stopMusic();
     }
+    m_bioCurator.stop();
+    m_curatorAdvice = BioCurator::CuratorAdvice {};
+    if ( m_shapesManager )
+        m_shapesManager->setCuratorAdvice( m_curatorAdvice );
     Unbind( wxEVT_IDLE, &RenderWindow::onIdle, this );
 }
 
@@ -482,6 +538,8 @@ void RenderWindow::onIdle( wxIdleEvent &event )
         m_telemetry.step( dtSec );
         if ( m_state == State::RUN && !m_impactFeedback.isHitStopActive() )
             m_highSpeedCapture.step( dtSec );
+        if ( m_state == State::RUN )
+            tickBioCurator( dtSec );
 
         if ( m_soundManager )
         {
@@ -554,7 +612,8 @@ void RenderWindow::onIdle( wxIdleEvent &event )
                     if ( StageDirector::shouldTriggerHighSpeedCapture(
                              m_newRecordInRound,
                              lastKillChainBlast,
-                             finishResonance ) )
+                             finishResonance,
+                             m_curatorAdvice.active && m_curatorAdvice.triggerSlowMoSalience ) )
                     {
                         m_highSpeedCapture.trigger();
                         m_highSpeedTriggeredInRound = true;
@@ -980,6 +1039,9 @@ void RenderWindow::onTelemetrySignal( wxCommandEvent &event )
 
 void RenderWindow::onRoundCompleted( wxCommandEvent &event )
 {
+    // REWARD is raised by the loadLevel() that follows (same dispatch), unless that load ends
+    // the stage: onStageFinished() then rewards once, so Level 5 is never rewarded twice.
+    m_curatorRoundRewardPending = true;
     m_highSpeedCapture.reset();
     m_newRecordInRound = false;
     m_roundFinishedAwaitingNext = false;
@@ -995,8 +1057,12 @@ void RenderWindow::onRoundCompleted( wxCommandEvent &event )
 
 void RenderWindow::onBallLost( wxCommandEvent &event )
 {
+    m_bioCurator.raiseFlags( BioCurator::CURATOR_FLAG_PUNISH | BioCurator::CURATOR_FLAG_LIFE_LOST );
     if ( m_shapesManager )
+    {
+        m_shapesManager->notifyBreach();
         m_shapesManager->stop();
+    }
     ++m_stageIncidents;
     if ( m_shapesManager )
         m_shapesManager->setStageIncidents( m_stageIncidents );
@@ -1021,6 +1087,9 @@ void RenderWindow::onTextCharShow( wxCommandEvent& )
 
 void RenderWindow::onStageFinished( wxCommandEvent& )
 {
+    // Stage cleared: reward + one consolidation with an atomic save (never on onRoundCompleted).
+    m_bioCurator.raiseFlags( BioCurator::CURATOR_FLAG_STAGE_CLEARED | BioCurator::CURATOR_FLAG_REWARD );
+    m_bioCurator.requestConsolidation( true );
     m_highSpeedCapture.reset();
     m_telemetry.reset();
     m_newRecordInRound = false;

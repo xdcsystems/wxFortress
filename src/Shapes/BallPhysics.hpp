@@ -706,12 +706,21 @@ namespace Shapes::Physics
     // Computes desired paddle center X for the autonomous robot.
     // Uses inverse paddle bounce geometry (theta = u * maxPaddleBounceDeg) to aim
     // at alive bricks directly or via left/right wall bank shots, preventing vertical loops.
+    inline constexpr float kRobotAimOffsetMax = 0.30f;          // Curator Skill Shot hint bound
+    inline constexpr float kRobotPreferredTargetBonus = 150.0f; // Curator Red Priority score bonus
+
+    // aimOffsetNorm (Curator Skill Shot hint, clamped to +/-kRobotAimOffsetMax): widens (> 0) or
+    // narrows (< 0) the chosen bounce |u| on the paddle. preferredTargetX (Curator Red Priority
+    // hint, < 0 = none): bricks in that column score better. Both are ignored while dry-bounce
+    // anti-loop steering is active; the defaults give exactly the unhinted target.
     inline float computeRobotTargetX(
         const BallState& ball,
         const Aabb& paddle,
         const std::vector<BrickItem>& bricks,
         const ArenaConfig& cfg,
-        unsigned int dryBounces = 0 )
+        unsigned int dryBounces = 0,
+        float aimOffsetNorm = 0.0f,
+        float preferredTargetX = -1.0f )
     {
         const float halfW = std::max( 0.5f * paddle.w, 1.0f );
         const float minCenter = halfW;
@@ -746,7 +755,13 @@ namespace Shapes::Physics
         float bestScore = std::numeric_limits<float>::max();
         float bestU = 0.0f;
 
-        auto evalCandidate = [ & ]( float tx, float ty, bool isBank ) {
+        const bool hintsAllowed = ( dryBounces == 0 );
+        const float aimOffset = ( hintsAllowed && std::isfinite( aimOffsetNorm ) )
+            ? std::clamp( aimOffsetNorm, -kRobotAimOffsetMax, kRobotAimOffsetMax )
+            : 0.0f;
+        const bool hasPreferred = hintsAllowed && std::isfinite( preferredTargetX ) && preferredTargetX >= 0.0f;
+
+        auto evalCandidate = [ & ]( float tx, float ty, bool isBank, bool preferred ) {
             const float dy = ty - paddleTopY;
             if ( dy <= 1.0f )
                 return;
@@ -773,6 +788,8 @@ namespace Shapes::Physics
                 if ( std::fabs( u ) < 0.08f )
                     score += 45.0f;
             }
+            if ( preferred )
+                score -= kRobotPreferredTargetBonus;
 
             if ( score < bestScore )
             {
@@ -790,9 +807,10 @@ namespace Shapes::Physics
             if ( !b.alive )
                 continue;
             const Vec2 bc = b.box.center();
-            evalCandidate( bc.x, bc.y, false );
-            evalCandidate( 2.0f * leftWallX - bc.x, bc.y, true );
-            evalCandidate( 2.0f * rightWallX - bc.x, bc.y, true );
+            const bool preferred = hasPreferred && std::fabs( bc.x - preferredTargetX ) <= 0.5f * b.box.w;
+            evalCandidate( bc.x, bc.y, false, preferred );
+            evalCandidate( 2.0f * leftWallX - bc.x, bc.y, true, preferred );
+            evalCandidate( 2.0f * rightWallX - bc.x, bc.y, true, preferred );
         }
 
         if ( !foundTarget )
@@ -805,6 +823,12 @@ namespace Shapes::Physics
             // Break any incipient vertical oscillation.
             const float nudgeSign = ( ( dryBounces % 2 ) == 0 ) ? 1.0f : -1.0f;
             bestU = nudgeSign * 0.38f;
+        }
+
+        if ( aimOffset != 0.0f )
+        {
+            const float widened = std::clamp( std::fabs( bestU ) + aimOffset, 0.0f, kMaxSafeU );
+            bestU = ( bestU < 0.0f ) ? -widened : widened;
         }
 
         // Clamp desired paddle center so the paddle stays inside walls AND still catches landX.
@@ -822,14 +846,17 @@ namespace Shapes::Physics
         float dtSec,
         const ArenaConfig& cfg,
         unsigned int dryBounces = 0,
-        bool allowEmergencyCatch = true )
+        bool allowEmergencyCatch = true,
+        float aimOffsetNorm = 0.0f,
+        float preferredTargetX = -1.0f )
     {
         if ( dtSec <= 0.0f )
             return;
 
         const float halfW = 0.5f * paddle.box.w;
         const float maxLeft = ( std::max )( 0.0f, cfg.width - paddle.box.w );
-        const float targetCenter = computeRobotTargetX( ball, paddle.box, bricks, cfg, dryBounces );
+        const float targetCenter =
+            computeRobotTargetX( ball, paddle.box, bricks, cfg, dryBounces, aimOffsetNorm, preferredTargetX );
         const float targetLeft = std::clamp( targetCenter - halfW, 0.0f, maxLeft );
 
         const float speedBoost = allowEmergencyCatch ? 1.6f : 1.0f;

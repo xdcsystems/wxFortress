@@ -8,6 +8,7 @@
 #include <glm/mat4x4.hpp>
 
 #include "AiProtocols.hpp"
+#include "BioCuratorBridge.hpp"
 #include "StageDirector.hpp"
 #include "BallPhysics.hpp"
 #include "Resonance.hpp"
@@ -65,6 +66,13 @@ namespace Shapes
             bool releaseMagLockedBalls() noexcept;
             void setStageIncidents( unsigned int incidents ) noexcept { m_stageIncidents = incidents; }
 
+            // BioCore Curator: latest advice (inactive advice = exact pre-Curator behaviour) and the
+            // observation snapshot (recordGapNorm is filled in by the caller, flags are events).
+            void setCuratorAdvice( const BioCurator::CuratorAdvice& advice ) noexcept { m_curatorAdvice = advice; }
+            const BioCurator::CuratorAdvice& curatorAdvice() const noexcept { return m_curatorAdvice; }
+            BioCurator::InputSnapshot curatorSnapshot() const noexcept;
+            void notifyBreach() noexcept { m_curatorBreachImpulse = 1.0f; }
+
             void update( double deltaTimeSec, int remainingSteps = 1 );
             void setPaddleMouseX( float mouseX );
             void setRenderAlpha( float alpha );
@@ -93,6 +101,10 @@ namespace Shapes
             Physics::Aabb updateBallPosition( const Physics::Aabb& boardBounds, bool syncPrev = false );
             void activateProtocol( AiProtocols::ProtocolKind kind );
             void syncPhysBricksFromBricks();
+            bool curatorHintsAllowed() const noexcept;
+            float curatorPreferredRedTargetX() const;
+            StageDirector::StageProfile curatorStageProfile() const noexcept;
+            void stepCuratorCounters( float dtSec, unsigned int bricksDestroyed ) noexcept;
 
         private:
             // Private data
@@ -122,6 +134,11 @@ namespace Shapes
             bool m_plasmaPeakAnnounced { false };
             unsigned int m_roundSkillShots { 0u };
             bool m_vectorCutAnnounced { false };
+
+            BioCurator::CuratorAdvice m_curatorAdvice {};
+            float m_curatorBrickRate { 0.0f };       // EMA of bricks destroyed per second
+            float m_curatorSkillShotImpulse { 0.0f }; // 1 on a Skill Shot, decays over ~2 s
+            float m_curatorBreachImpulse { 0.0f };    // 1 on a breach, decays over ~3 s of play
 
             Physics::ArenaConfig m_arenaCfg {};
             std::vector<BallInstance> m_balls;

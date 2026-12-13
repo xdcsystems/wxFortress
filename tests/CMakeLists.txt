@@ -53,6 +53,29 @@ if( TARGET GTest::gtest_main AND TARGET wxfortress_biocore )
         VERBATIM
     )
     add_dependencies( run_perf ut_BioCore )
+
+    # BioCore Curator bridge (headless, always built with BioCore, whatever WXFORTRESS_ENABLE_BIOCORE
+    # says for wxFortress): triple buffer, watchdog, persistence and the bounded game modulators.
+    find_package( Threads REQUIRED )
+    add_executable( ut_BioCoreCurator ut_BioCoreCurator.cpp "${CMAKE_SOURCE_DIR}/src/Shapes/BioCuratorBridge.cpp" )
+    target_compile_features( ut_BioCoreCurator PRIVATE cxx_std_17 )
+    target_compile_definitions( ut_BioCoreCurator PRIVATE WXFORTRESS_ENABLE_BIOCORE=1 )
+    if( MSVC )
+        target_compile_options( ut_BioCoreCurator PRIVATE /W4 )
+    elseif( CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" )
+        target_compile_options( ut_BioCoreCurator PRIVATE -Wall -Wextra )
+    endif()
+    target_include_directories(
+        ut_BioCoreCurator
+        PRIVATE
+        "${CMAKE_SOURCE_DIR}/src"
+        "${CMAKE_SOURCE_DIR}/src/Common"
+        "${CMAKE_SOURCE_DIR}/src/Shapes"
+    )
+    target_link_libraries( ut_BioCoreCurator PRIVATE wxfortress_biocore GTest::gtest_main glm::glm Threads::Threads )
+    gtest_discover_tests( ut_BioCoreCurator DISCOVERY_MODE PRE_TEST )
+    list( APPEND WXFORTRESS_TEST_TARGETS ut_BioCoreCurator )
+    list( APPEND WXFORTRESS_TEST_COMMANDS COMMAND $<TARGET_FILE:ut_BioCoreCurator> )
 endif()
 
 # 3. Full GoogleTest/GoogleMock integration suite (ut_Fortress)
@@ -73,6 +96,10 @@ if( TARGET GTest::gtest AND TARGET GTest::gmock )
 
     target_compile_features( ${NAME} PRIVATE cxx_std_17 )
     target_compile_definitions( ${NAME} PRIVATE WXFORTRESS_TESTING )
+    if( WXFORTRESS_ENABLE_BIOCORE )
+        target_compile_definitions( ${NAME} PRIVATE WXFORTRESS_ENABLE_BIOCORE=1 )
+        target_link_libraries( ${NAME} PRIVATE wxfortress_biocore )
+    endif()
 
     if( MSVC )
         target_compile_definitions( ${NAME} PRIVATE $<$<CONFIG:Debug>:_CONSOLE> )
@@ -142,7 +169,7 @@ if( WXFORTRESS_TEST_TARGETS )
         ${WXFORTRESS_TEST_COMMANDS}
         DEPENDS ${WXFORTRESS_TEST_TARGETS}
         WORKING_DIRECTORY $<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>
-        COMMENT "Running ALL GoogleTest suites (ut_BallPhysics + ut_BioCore + ut_Fortress)"
+        COMMENT "Running ALL GoogleTest suites (ut_BallPhysics + ut_BioCore + ut_BioCoreCurator + ut_Fortress)"
         USES_TERMINAL
         VERBATIM
     )
