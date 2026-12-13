@@ -363,7 +363,8 @@ int Movie::streamComponentOpen( unsigned int streamIndex )
                 << std::endl;
 
             m_hwPixFormat = AV_PIX_FMT_NONE;
-            avctx->get_format = nullptr;
+            // FFmpeg calls get_format unconditionally (ff_get_format): restore the default, never null.
+            avctx->get_format = avcodec_default_get_format;
             avctx->hw_device_ctx = nullptr;
             avctx->pix_fmt = AV_PIX_FMT_YUV420P; // https://habr.com/ru/companies/intel/articles/575632/
         }
