@@ -10,7 +10,8 @@ if( TARGET GTest::gtest_main )
         test_brick_mechanics.cpp
         test_skill_shot.cpp
         test_ai_protocols.cpp
-        test_stage_director.cpp )
+        test_stage_director.cpp
+        test_curator_voice.cpp )
     target_compile_features( ut_BallPhysics PRIVATE cxx_std_17 )
     target_include_directories(
         ut_BallPhysics
@@ -97,8 +98,9 @@ if( TARGET GTest::gtest AND TARGET GTest::gmock )
     target_compile_features( ${NAME} PRIVATE cxx_std_17 )
     target_compile_definitions( ${NAME} PRIVATE WXFORTRESS_TESTING )
     if( WXFORTRESS_ENABLE_BIOCORE )
+        find_package( Threads REQUIRED )
         target_compile_definitions( ${NAME} PRIVATE WXFORTRESS_ENABLE_BIOCORE=1 )
-        target_link_libraries( ${NAME} PRIVATE wxfortress_biocore )
+        target_link_libraries( ${NAME} PRIVATE wxfortress_biocore Threads::Threads )
     endif()
 
     if( MSVC )

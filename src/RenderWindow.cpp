@@ -248,10 +248,16 @@ void RenderWindow::startBioCurator()
     if ( path.empty() )
         path = wxFileName( wxStandardPaths::Get().GetUserLocalDataDir(), "curator_brain.bion" ).GetFullPath();
 
+    // A bare file name (no directory part) lives in the current working directory; a path without
+    // a file name (trailing separator) disables persistence.
     BioCurator::BridgeConfig cfg {};
     const wxFileName target( path );
-    if ( target.DirExists() || wxFileName::Mkdir( target.GetPath(), wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
-        cfg.brainPath = std::string( path.utf8_str() );
+    if ( !target.GetFullName().empty() )
+    {
+        const wxString dir = target.GetPath();
+        if ( dir.empty() || target.DirExists() || wxFileName::Mkdir( dir, wxS_DIR_DEFAULT, wxPATH_MKDIR_FULL ) )
+            cfg.brainPath = std::string( path.utf8_str() );
+    }
     m_bioCurator.start( cfg );
 #endif
 }
@@ -301,7 +307,11 @@ void RenderWindow::loadLevel( unsigned short level )
                 m_stage,
                 m_hudStatus.hasTransient() );
             if ( !escMsg.empty() )
+            {
                 m_hudStatus.showTransient( escMsg, 2.4 );
+                if ( m_soundManager )
+                    m_soundManager->playCuratorVoice( CuratorVoiceId::Escalation );
+            }
         }
         if ( m_soundManager && m_state != State::PLAY )
             m_soundManager->playMusic( level );
@@ -421,6 +431,7 @@ void RenderWindow::stop()
     {
         m_soundManager->stopLaunchAudio();
         m_soundManager->stopMusic();
+        m_soundManager->stopCuratorVoice();
     }
     m_bioCurator.stop();
     m_curatorAdvice = BioCurator::CuratorAdvice {};
@@ -861,7 +872,10 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
     {
         const bool enabled = m_shapesManager->toggleRobotMode();
         if ( m_soundManager )
+        {
             m_soundManager->playRobotToggle( enabled );
+            m_soundManager->playCuratorVoice( enabled ? CuratorVoiceId::RobotOn : CuratorVoiceId::RobotOff );
+        }
         if ( enabled )
             m_hudStatus.clearTransient();
         Refresh( false );
@@ -951,6 +965,8 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
             if ( event.GetKeyCode() == 'Y' ||
                 event.GetKeyCode() == 'y' )
             {
+                if ( m_soundManager )
+                    m_soundManager->stopCuratorVoice();
                 m_stageIncidents = 0;
                 if ( m_shapesManager )
                     m_shapesManager->setStageIncidents( 0 );
@@ -1026,15 +1042,27 @@ void RenderWindow::onProtocolActivated( wxCommandEvent &event )
     if ( banner && banner[ 0 ] != '\0' )
         m_hudStatus.showTransient( banner, 2.0 );
     if ( m_soundManager )
-        m_soundManager->playProtocolActivate( AiProtocols::isRiskyProtocol( kind ) );
+    {
+        const bool risky = AiProtocols::isRiskyProtocol( kind );
+        m_soundManager->playProtocolActivate( risky );
+        if ( risky )
+            m_soundManager->playCuratorVoice( CuratorVoiceId::ProtocolRisk );
+    }
 }
 
 void RenderWindow::onTelemetrySignal( wxCommandEvent &event )
 {
     const auto ev = static_cast<StageDirector::TelemetryEvent>( event.GetInt() );
     const std::string msg = m_telemetry.tryEmit( ev, m_stage, m_hudStatus.hasTransient() );
-    if ( !msg.empty() )
-        m_hudStatus.showTransient( msg, 2.2 );
+    if ( msg.empty() )
+        return;
+    m_hudStatus.showTransient( msg, 2.2 );
+    if ( !m_soundManager )
+        return;
+    if ( ev == StageDirector::TelemetryEvent::PlasmaPeak )
+        m_soundManager->playCuratorVoice( CuratorVoiceId::PlasmaPeak );
+    if ( ev == StageDirector::TelemetryEvent::VectorCut )
+        m_soundManager->playCuratorVoice( CuratorVoiceId::VectorCut );
 }
 
 void RenderWindow::onRoundCompleted( wxCommandEvent &event )
@@ -1072,6 +1100,8 @@ void RenderWindow::onBallLost( wxCommandEvent &event )
     m_impactFeedback.triggerBreachFlash();
     m_hudStatus.showTransient( "INCIDENT 1844/27: BREACH", 2.8 );
     m_soundManager->playBallLost();
+    // Deferred while BallLost.wav plays; cancelled if the next launch starts first.
+    m_soundManager->playCuratorVoice( CuratorVoiceId::Breach );
     m_state = State::NEWROUND;
     resetSimulationTiming();
 
@@ -1100,5 +1130,13 @@ void RenderWindow::onStageFinished( wxCommandEvent& )
     m_state = State::FINISHED;
     resetSimulationTiming();
     if ( m_soundManager )
+    {
         m_soundManager->playVictoryMusic();
+        // Spoken verdict (mirrors StageDirector::finishAssessmentLine); waits for LevelComplete.wav
+        // and ducks the victory music while it speaks.
+        const CuratorVoiceId verdict = ( m_stageIncidents == 0u )
+            ? CuratorVoiceId::StageNominal
+            : ( ( m_stageIncidents <= 2u ) ? CuratorVoiceId::StageStable : CuratorVoiceId::StageRecalibrate );
+        m_soundManager->playCuratorVoice( verdict );
+    }
 }

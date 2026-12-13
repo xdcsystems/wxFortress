@@ -23,9 +23,16 @@ namespace MusicGain
         bool inHelpMusic { false };
         bool inVictoryMusic { false };
         double tempDuckRemaining { 0.0 };
+        // Curator voice ducking: unlike pause ducking it also lowers the victory music.
+        double voiceDuckRemaining { 0.0 };
         float resonanceScale { 1.0f };
         float currentGain { 0.030f };
     };
+
+    inline bool isDuckTimerActive( double remainingSec ) noexcept
+    {
+        return std::isfinite( remainingSec ) && remainingSec > 0.0;
+    }
 
     inline float computeTargetMusicGain(
         const MusicGainState& state,
@@ -33,22 +40,21 @@ namespace MusicGain
     {
         if ( state.muted )
             return 0.0f;
+        if ( state.inHelpMusic )
+            return cfg.helpGain;
 
-        const float baseGain = state.inHelpMusic
-            ? cfg.helpGain
-            : ( state.inVictoryMusic ? cfg.victoryGain : cfg.normalGain );
+        const bool voiceDuck = isDuckTimerActive( state.voiceDuckRemaining );
+        // Pause ducking never lowers the victory music; a Curator voice line does.
+        if ( state.inVictoryMusic )
+            return voiceDuck ? cfg.duckedGain : cfg.victoryGain;
 
-        if ( !state.inHelpMusic && !state.inVictoryMusic )
-        {
-            if ( state.ducked || state.tempDuckRemaining > 0.0 )
-                return cfg.duckedGain;
+        if ( state.ducked || isDuckTimerActive( state.tempDuckRemaining ) || voiceDuck )
+            return cfg.duckedGain;
 
-            const float scale = std::isfinite( state.resonanceScale )
-                ? std::clamp( state.resonanceScale, 0.5f, 1.0f )
-                : 1.0f;
-            return ( std::max )( cfg.duckedGain, baseGain * scale );
-        }
-        return baseGain;
+        const float scale = std::isfinite( state.resonanceScale )
+            ? std::clamp( state.resonanceScale, 0.5f, 1.0f )
+            : 1.0f;
+        return ( std::max )( cfg.duckedGain, cfg.normalGain * scale );
     }
 
     inline bool isMusicGainTransitioning(
@@ -56,10 +62,11 @@ namespace MusicGain
         const MusicGainConfig& cfg = {} ) noexcept
     {
         const float target = computeTargetMusicGain( state, cfg );
-        const bool tempActive = std::isfinite( state.tempDuckRemaining ) && state.tempDuckRemaining > 0.0;
+        const bool tempActive = isDuckTimerActive( state.tempDuckRemaining );
+        const bool voiceActive = isDuckTimerActive( state.voiceDuckRemaining );
         const bool gainPending = std::isfinite( state.currentGain ) && std::isfinite( target ) &&
             std::abs( target - state.currentGain ) >= 1e-4f;
-        return tempActive || gainPending;
+        return tempActive || voiceActive || gainPending;
     }
 
     inline bool stepMusicGain(
@@ -75,6 +82,10 @@ namespace MusicGain
         {
             state.tempDuckRemaining = ( std::max )( 0.0, state.tempDuckRemaining - clampedDt );
         }
+        if ( !std::isfinite( state.voiceDuckRemaining ) )
+            state.voiceDuckRemaining = 0.0;
+        else if ( state.voiceDuckRemaining > 0.0 )
+            state.voiceDuckRemaining = ( std::max )( 0.0, state.voiceDuckRemaining - clampedDt );
 
         const float target = computeTargetMusicGain( state, cfg );
         const float diff = target - state.currentGain;
