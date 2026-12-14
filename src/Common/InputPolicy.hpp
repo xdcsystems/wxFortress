@@ -17,9 +17,10 @@ namespace InputPolicy
         Finished
     };
 
+    // Ignore, not None: X11 <GL/glxew.h> defines a None macro.
     enum class LeftClickAction : unsigned char
     {
-        None,
+        Ignore,
         LaunchRound,
         ReleaseMagLock,
         ResumeFromPause
@@ -89,14 +90,14 @@ namespace InputPolicy
         GamePhase phase, bool cursorInsideClient, bool hasMagLockedBalls ) noexcept
     {
         if ( !cursorInsideClient )
-            return LeftClickAction::None;
+            return LeftClickAction::Ignore;
 
         switch ( phase )
         {
             case GamePhase::NewRound:
                 return LeftClickAction::LaunchRound;
             case GamePhase::Run:
-                return hasMagLockedBalls ? LeftClickAction::ReleaseMagLock : LeftClickAction::None;
+                return hasMagLockedBalls ? LeftClickAction::ReleaseMagLock : LeftClickAction::Ignore;
             case GamePhase::Pause:
                 return LeftClickAction::ResumeFromPause;
             case GamePhase::Play:
@@ -106,6 +107,6 @@ namespace InputPolicy
             case GamePhase::Finished:
                 break;
         }
-        return LeftClickAction::None;
+        return LeftClickAction::Ignore;
     }
 } // namespace InputPolicy

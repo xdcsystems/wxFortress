@@ -165,9 +165,9 @@ TEST( InputPolicyTest, LeftClickActionPerPhase )
         for ( const bool magLock : { false, true } )
         {
             // Clicks outside the chamber never act.
-            EXPECT_EQ( InputPolicy::resolveLeftClickAction( phase, false, magLock ), LeftClickAction::None );
+            EXPECT_EQ( InputPolicy::resolveLeftClickAction( phase, false, magLock ), LeftClickAction::Ignore );
 
-            LeftClickAction expected = LeftClickAction::None;
+            LeftClickAction expected = LeftClickAction::Ignore;
             if ( phase == GamePhase::NewRound )
                 expected = LeftClickAction::LaunchRound;
             if ( phase == GamePhase::Run && magLock )
@@ -180,6 +180,6 @@ TEST( InputPolicyTest, LeftClickActionPerPhase )
     }
 
     // An accidental click during active play must never pause the game.
-    EXPECT_EQ( InputPolicy::resolveLeftClickAction( GamePhase::Run, true, false ), LeftClickAction::None );
+    EXPECT_EQ( InputPolicy::resolveLeftClickAction( GamePhase::Run, true, false ), LeftClickAction::Ignore );
     EXPECT_EQ( InputPolicy::resolveLeftClickAction( GamePhase::Run, true, true ), LeftClickAction::ReleaseMagLock );
 }

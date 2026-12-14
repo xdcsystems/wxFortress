@@ -563,7 +563,12 @@ void RenderWindow::syncMouseLock( bool cursorInsideClient )
     if ( decision.shouldLock )
     {
         if ( !applyMouseLock() )
+        {
+            // Transient refusal (e.g. Win32 foreground race on toast / IME / WM_LBUTTONDOWN):
+            // stay armed so the next EVT_MOTION / EVT_ENTER_WINDOW retries the lock.
             releaseMouseLock();
+            m_mouseLockArmed = true;
+        }
         return;
     }
 
@@ -652,7 +657,11 @@ void RenderWindow::pauseForDeactivation()
     m_shapesManager->pause();
     setState( State::PAUSE );
     resetSimulationTiming();
+    // Duck the music now: onIdle() may sleep in PAUSE without RequestMore().
+    if ( m_soundManager )
+        m_soundManager->setMusicDucked( true );
     Refresh( false );
+    wxWakeUpIdle();
 }
 
 void RenderWindow::onHostActivated()
@@ -729,6 +738,8 @@ void RenderWindow::onIdle( wxIdleEvent &event )
     const auto* topLevel = wxDynamicCast( wxGetTopLevelParent( this ), wxTopLevelWindow );
     if ( !IsShownOnScreen() || ( topLevel && topLevel->IsIconized() ) )
     {
+        // Safety net if the host was minimized / hidden without EVT_ICONIZE reaching MainFrame.
+        releaseMouseLock();
         if ( m_mediaManager )
             m_mediaManager->cancelSkipHold();
         resetSimulationTiming();
@@ -805,10 +816,17 @@ void RenderWindow::onIdle( wxIdleEvent &event )
                 else
                 {
                     m_countDown = 0;
+                    // Host deactivated during LAUNCHING / COUNTDOWN: the round enters stasis
+                    // right after the launch, so the rocket is not fired into the background.
+                    const bool pauseOnLaunch = ( !m_hostActive || m_hostIconized ) &&
+                        InputPolicy::shouldAutoPauseOnDeactivation(
+                            InputPolicy::GamePhase::Run, m_isRunning, IsBeingDeleted(),
+                            m_shapesManager && m_shapesManager->isRobotMode() );
                     if ( m_soundManager )
                     {
                         m_soundManager->stopLaunchAudio();
-                        m_soundManager->playRocket();
+                        if ( !pauseOnLaunch )
+                            m_soundManager->playRocket();
                     }
                     // Fresh advice right before launch: the speed scale already reflects any
                     // breach raised during NEWROUND / COUNTDOWN (no stale pre-breach advice).
@@ -826,8 +844,7 @@ void RenderWindow::onIdle( wxIdleEvent &event )
                     FramePacing::resetFixedStep( m_fixedStep );
                     if ( m_shapesManager )
                         m_shapesManager->setRenderAlpha( 1.0f );
-                    // Host deactivated during LAUNCHING / COUNTDOWN: enter stasis right away.
-                    if ( !m_hostActive || m_hostIconized )
+                    if ( pauseOnLaunch )
                         pauseForDeactivation();
                 }
             }
@@ -1115,8 +1132,7 @@ void RenderWindow::onLeftDown( wxMouseEvent &event )
             wxWakeUpIdle();
         break;
 
-        // LeftClickAction::None (not spelled here: X11 <GL/glxew.h> defines a None macro).
-        default:
+        case InputPolicy::LeftClickAction::Ignore:
             event.Skip();
         break;
     }
