@@ -20,6 +20,8 @@ class App : public wxApp
         const wxString& bioCoreBrainPath() const noexcept { return m_bioCoreBrainPath; }
 
     private:
+        void onActivateApp( wxActivateEvent& event );
+
         MainFrame* m_mainFrame { nullptr };
         bool m_robotRequested { false };
         bool m_noBioCore { false };

@@ -68,6 +68,8 @@ bool App::OnInit()
         }
     }
 
+    Bind( wxEVT_ACTIVATE_APP, &App::onActivateApp, this );
+
     try
     {
         m_mainFrame = new MainFrame(); // will delete by wxApp at exit as top level window
@@ -88,6 +90,14 @@ bool App::OnInit()
   
     // Something went wrong ...
     return false;
+}
+
+// Alt+Tab / switching to another application: release the chamber handle and pause active play.
+void App::onActivateApp( wxActivateEvent& event )
+{
+    if ( !event.GetActive() && m_mainFrame && wxTopLevelWindows.Find( m_mainFrame ) && !m_mainFrame->IsBeingDeleted() )
+        m_mainFrame->onAppDeactivated();
+    event.Skip();
 }
 
 bool App::OnExceptionInMainLoop()

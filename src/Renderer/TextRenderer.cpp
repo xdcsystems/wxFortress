@@ -245,7 +245,7 @@ void TextRenderer::switchToFinishState( unsigned short stage, unsigned int incid
 void TextRenderer::switchToHelpState()
 {
     m_state = TextRendererState::HELP;
-    m_startLinePosition = 530.f;
+    m_startLinePosition = 596.f;
 
     m_message = {
         "LABORATORY NO. 8",
@@ -253,21 +253,23 @@ void TextRenderer::switchToHelpState()
         "Test stand 2644 - k/17",
         " ",
         "After video channel activated, start item movement",
-        "by press the Launch button [ <space> key ].",
+        "by Launch button [ <Space> key / LMB ].",
         " ",
         "To manipulator control use LEFT / RIGHT lever",
-        "or pointer [ <left> <right> keys / mouse ].",
+        "or control handle [ <Left> <Right> keys / mouse ].",
+        "During active test, handle is locked to chamber.",
         " ",
         "To toggle AI training manipulator, press [ <A> key ].",
         " ",
-        "To stop item movement, press the Launch button again.",
-        "The chamber with the item will be transferred to stasis,",
-        "the item will frozen.",
+        "To transfer chamber to stasis and release handle,",
+        "press Launch button [ <Space> key ] again.",
+        "The item will freeze until resumed.",
         " ",
         "Chamber acoustic resonance feed runs nonstop.",
         "To mute or restore it, press [ <M> key ].",
         " ",
-        "To exit press Emergency button [ <Esc> key ]"
+        "To exit press Emergency button [ <Esc> key ].",
+        "Press [ <Esc> ] to return from this manual."
     };
 }
 

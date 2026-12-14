@@ -42,10 +42,19 @@ class MainFrame final : public wxFrame
         void start();
         void stop();
 
+        // App-level deactivation (EVT_ACTIVATE_APP): forwarded to the render surface.
+        void onAppDeactivated();
+
     private:
         // Event Handlers
         void onClose( wxCloseEvent& );
         void onActivate( wxActivateEvent& );
+        void onIconize( wxIconizeEvent& );
+        void onMove( wxMoveEvent& );
+#if wxCHECK_VERSION( 3, 1, 3 )
+        void onDpiChanged( wxDPIChangedEvent& );
+#endif
+        bool canForwardToRenderSurface() const;
         void onChildWndInitialized( wxCommandEvent& );
         void onLaunchPressed( wxCommandEvent& );
         void onLaunchClicked( wxCommandEvent& );

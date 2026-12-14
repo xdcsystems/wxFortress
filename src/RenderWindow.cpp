@@ -63,6 +63,9 @@ BEGIN_EVENT_TABLE( RenderWindow, wxGLCanvas )
     EVT_KEY_UP( RenderWindow::onKeyReleased )
     EVT_KILL_FOCUS( RenderWindow::onKillFocus )
     EVT_MOTION( RenderWindow::onMouseMove )
+    EVT_ENTER_WINDOW( RenderWindow::onMouseEnter )
+    EVT_LEFT_DOWN( RenderWindow::onLeftDown )
+    EVT_LEFT_DCLICK( RenderWindow::onLeftDown )
     EVT_SIZE( RenderWindow::onSize )
     EVT_COMMAND( wxID_ANY, wxEVT_CURRENT_SCORE_INCREASED, RenderWindow::onScoreIncreased )
     EVT_COMMAND( wxID_ANY, wxEVT_ROUND_COMPLETED, RenderWindow::onRoundCompleted )
@@ -112,6 +115,7 @@ RenderWindow::RenderWindow(
 
 RenderWindow::~RenderWindow()
 {
+    releaseMouseLock();
     m_bioCurator.stop();
     ensureContextCurrent();
     if ( m_mediaManager )
@@ -291,7 +295,7 @@ void RenderWindow::publishBioCuratorSnapshot()
 
 void RenderWindow::playIntro()
 {
-    m_state = State::PLAY;
+    setState( State::PLAY );
     m_mediaManager->playIntro();
 }
 
@@ -400,7 +404,7 @@ void RenderWindow::resetSimulationTiming()
 
 void RenderWindow::start()
 {
-    m_state = State::NEWROUND;
+    setState( State::NEWROUND );
     m_isRunning = true;
     m_impactFeedback.reset();
     m_highSpeedCapture.reset();
@@ -440,6 +444,7 @@ void RenderWindow::triggerLaunch()
 
 void RenderWindow::stop()
 {
+    releaseMouseLock();
     m_isRunning = false;
     m_impactFeedback.reset();
     m_hudStatus.clearTransient();
@@ -479,20 +484,206 @@ void RenderWindow::switchRun()
         if ( m_soundManager )
             m_soundManager->playSiren();
 
-        m_state = State::LAUNCHING;
+        setState( State::LAUNCHING );
         return;
     }
 
     if ( m_shapesManager->isRunning() )
     {
         m_shapesManager->pause();
-        m_state = State::PAUSE;
+        setState( State::PAUSE );
     }
     else
     {
         m_shapesManager->run( false );
-        m_state = State::RUN;
+        setState( State::RUN );
     }
+}
+
+// Single state transition point: every phase change re-evaluates the chamber handle lock.
+void RenderWindow::setState( State next )
+{
+    m_state = next;
+    syncMouseLock();
+}
+
+InputPolicy::GamePhase RenderWindow::toInputPhase( State state ) noexcept
+{
+    switch ( state )
+    {
+        case State::HELP:
+            return InputPolicy::GamePhase::Help;
+        case State::PLAY:
+            return InputPolicy::GamePhase::Play;
+        case State::RUN:
+            return InputPolicy::GamePhase::Run;
+        case State::PAUSE:
+            return InputPolicy::GamePhase::Pause;
+        case State::LAUNCHING:
+            return InputPolicy::GamePhase::Launching;
+        case State::COUNTDOWN:
+            return InputPolicy::GamePhase::Countdown;
+        case State::NEWROUND:
+            return InputPolicy::GamePhase::NewRound;
+        case State::FINISHED:
+            return InputPolicy::GamePhase::Finished;
+    }
+    return InputPolicy::GamePhase::Play;
+}
+
+bool RenderWindow::isCursorInsideClient() const
+{
+    return GetClientRect().Contains( ScreenToClient( wxGetMousePosition() ) );
+}
+
+void RenderWindow::syncMouseLock()
+{
+    syncMouseLock( isCursorInsideClient() );
+}
+
+void RenderWindow::syncMouseLock( bool cursorInsideClient )
+{
+    InputPolicy::LockContext ctx {};
+    ctx.phase = toInputPhase( m_state );
+    ctx.isInitialized = m_isInitialized;
+    ctx.isRunning = m_isRunning;
+    ctx.isRobotMode = m_shapesManager && m_shapesManager->isRobotMode();
+#if defined( WXFORTRESS_TESTING )
+    ctx.isTestingBuild = true;
+#endif
+    ctx.hostActive = m_hostActive;
+    ctx.windowVisible = !IsBeingDeleted() && IsShownOnScreen();
+    const auto* topLevel = wxDynamicCast( wxGetTopLevelParent( this ), wxTopLevelWindow );
+    ctx.windowIconized = m_hostIconized || ( topLevel && topLevel->IsIconized() );
+    const wxSize clientSize = GetClientSize();
+    ctx.clientWidth = clientSize.x;
+    ctx.clientHeight = clientSize.y;
+
+    const InputPolicy::LockDecision decision = InputPolicy::shouldLockMouse( ctx, cursorInsideClient, m_mouseLocked );
+    if ( decision.shouldLock )
+    {
+        if ( !applyMouseLock() )
+            releaseMouseLock();
+        return;
+    }
+
+    releaseMouseLock();
+    m_mouseLockArmed = decision.shouldArm;
+}
+
+// Locks the handle to the chamber client rect (Win32 ::ClipCursor) and hides it. Never calls
+// CaptureMouse() / WarpPointer(): a pointer grab breaks WM hotkeys on X11 and is a no-op on Wayland.
+bool RenderWindow::applyMouseLock()
+{
+#if !defined( WXFORTRESS_TESTING )
+    #if defined( _WIN32 )
+    // Win32 physical screen pixels only (never mixed with wx logical GetClientSize()).
+    const wxWindow* top = wxGetTopLevelParent( this );
+    if ( !top )
+        return false;
+    const HWND topHwnd = static_cast<HWND>( top->GetHWND() );
+    if ( ::GetForegroundWindow() != topHwnd )
+        return false;
+
+    const HWND hwnd = static_cast<HWND>( GetHWND() );
+    RECT rc {};
+    if ( !::GetClientRect( hwnd, &rc ) )
+        return false;
+    if ( ( rc.right - rc.left ) < InputPolicy::kMinLockExtentPx || ( rc.bottom - rc.top ) < InputPolicy::kMinLockExtentPx )
+        return false;
+
+    // ClipCursor RECT is half-open [left, right) x [top, bottom): no -1 adjustment needed.
+    POINT topLeft { rc.left, rc.top };
+    POINT bottomRight { rc.right, rc.bottom };
+    if ( !::ClientToScreen( hwnd, &topLeft ) || !::ClientToScreen( hwnd, &bottomRight ) )
+        return false;
+    const RECT screenRc { topLeft.x, topLeft.y, bottomRight.x, bottomRight.y };
+
+    // Multi-monitor safety (negative coordinates on left / upper monitors): clip to the monitor.
+    MONITORINFO mi {};
+    mi.cbSize = sizeof( mi );
+    const HMONITOR monitor = ::MonitorFromWindow( hwnd, MONITOR_DEFAULTTONEAREST );
+    if ( !monitor || !::GetMonitorInfoW( monitor, &mi ) )
+        return false;
+    RECT clipped {};
+    if ( !::IntersectRect( &clipped, &screenRc, &mi.rcMonitor ) )
+        return false;
+    if ( ( clipped.right - clipped.left ) < InputPolicy::kMinLockExtentPx ||
+         ( clipped.bottom - clipped.top ) < InputPolicy::kMinLockExtentPx )
+        return false;
+    if ( !::ClipCursor( &clipped ) )
+        return false;
+    #endif
+    if ( !m_mouseLocked )
+        SetCursor( wxCursor( wxCURSOR_BLANK ) );
+    m_mouseLocked = true;
+    m_mouseLockArmed = false;
+    return true;
+#else
+    return false;
+#endif
+}
+
+// Idempotent: safe from stop(), the destructor and every state transition.
+void RenderWindow::releaseMouseLock()
+{
+    if ( m_mouseLocked )
+    {
+#if !defined( WXFORTRESS_TESTING )
+    #if defined( _WIN32 )
+        ::ClipCursor( nullptr );
+    #endif
+        SetCursor( wxNullCursor );
+#endif
+        m_mouseLocked = false;
+    }
+    m_mouseLockArmed = false;
+}
+
+// RUN -> PAUSE on focus loss / deactivation / minimize (never a toggle: repeated calls are no-ops).
+void RenderWindow::pauseForDeactivation()
+{
+    releaseMouseLock();
+    if ( !m_shapesManager ||
+         !InputPolicy::shouldAutoPauseOnDeactivation(
+             toInputPhase( m_state ), m_isRunning, IsBeingDeleted(), m_shapesManager->isRobotMode() ) )
+        return;
+
+    m_shapesManager->pause();
+    setState( State::PAUSE );
+    resetSimulationTiming();
+    Refresh( false );
+}
+
+void RenderWindow::onHostActivated()
+{
+    m_hostActive = true;
+    m_hostIconized = false;
+    syncMouseLock();
+}
+
+void RenderWindow::onHostDeactivated()
+{
+    m_hostActive = false;
+    pauseForDeactivation();
+}
+
+void RenderWindow::onHostIconized( bool iconized )
+{
+    m_hostIconized = iconized;
+    if ( iconized )
+    {
+        pauseForDeactivation();
+        return;
+    }
+    syncMouseLock();
+}
+
+void RenderWindow::onHostMoved()
+{
+    // The clip rect is in screen pixels: recompute it after a move / DPI change.
+    if ( m_mouseLocked )
+        syncMouseLock();
 }
 
 void RenderWindow::resize( const wxSize &size )
@@ -504,8 +695,8 @@ void RenderWindow::resize( const wxSize &size )
         ensureContextCurrent();
 
     const wxSize physSize = size * GetContentScaleFactor();
-    const GLsizei vpW = std::max<GLsizei>( 1, static_cast<GLsizei>( physSize.GetWidth() ) );
-    const GLsizei vpH = std::max<GLsizei>( 1, static_cast<GLsizei>( physSize.GetHeight() ) );
+    const GLsizei vpW = ( std::max<GLsizei> )( 1, static_cast<GLsizei>( physSize.GetWidth() ) );
+    const GLsizei vpH = ( std::max<GLsizei> )( 1, static_cast<GLsizei>( physSize.GetHeight() ) );
     GL_CHECK( glViewport( 0, 0, vpW, vpH ) );
 
     const auto &projection =
@@ -595,7 +786,7 @@ void RenderWindow::onIdle( wxIdleEvent &event )
                 wxCommandEvent roundStartedEvent( wxEVT_NEW_ROUND_STARTED );
                 ProcessWindowEvent( roundStartedEvent );
 
-                m_state = State::COUNTDOWN;
+                setState( State::COUNTDOWN );
                 m_countDown = 3;
                 if ( m_soundManager )
                     m_soundManager->playCountdown();
@@ -630,11 +821,14 @@ void RenderWindow::onIdle( wxIdleEvent &event )
                     m_curatorAccumSec = 0.0;
                     if ( m_shapesManager )
                         m_shapesManager->run( true );
-                    m_state = State::RUN;
+                    setState( State::RUN );
                     m_lastLaunchTime = std::chrono::steady_clock::now();
                     FramePacing::resetFixedStep( m_fixedStep );
                     if ( m_shapesManager )
                         m_shapesManager->setRenderAlpha( 1.0f );
+                    // Host deactivated during LAUNCHING / COUNTDOWN: enter stasis right away.
+                    if ( !m_hostActive || m_hostIconized )
+                        pauseForDeactivation();
                 }
             }
         }
@@ -745,11 +939,16 @@ void RenderWindow::renderHud()
     constexpr float kMarginX = 18.0f;
     const float hudY = static_cast<float>( clientSize.y ) - 28.0f;
 
+    const bool isPaused = ( m_state == State::PAUSE );
     const unsigned int mult = m_shapesManager ? m_shapesManager->resonanceMultiplier() : 1u;
-    const bool showZone1 = ( mult >= 2u );
+    // Zone 1 is hidden in stasis: RESONANCE xN would overlap Pause.png in the top-left corner.
+    const bool showZone1 = ( mult >= 2u ) && !isPaused;
     const bool isRobot = m_shapesManager && m_shapesManager->isRobotMode();
     const std::string protocolHud = m_shapesManager ? m_shapesManager->activeProtocolHudText() : std::string {};
-    const Resonance::HudStatus::DisplayLine zone2 = m_hudStatus.resolveZone2( isRobot, m_currentScore, m_hiScore, protocolHud );
+    // Launch hint strictly in NEWROUND (never LAUNCHING / COUNTDOWN), lowest Zone 2 priority.
+    const bool showLaunchHint = ( m_state == State::NEWROUND );
+    const Resonance::HudStatus::DisplayLine zone2 =
+        m_hudStatus.resolveZone2( isRobot, m_currentScore, m_hiScore, protocolHud, isPaused, showLaunchHint );
     const bool showZone2 = zone2.visible && !zone2.text.empty();
     if ( !showZone1 && !showZone2 )
         return;
@@ -871,6 +1070,7 @@ void RenderWindow::onSize( wxSizeEvent &event )
     }
 
     resize( event.GetSize() );
+    syncMouseLock();
 }
 
 void RenderWindow::onMouseMove( wxMouseEvent &event )
@@ -881,7 +1081,45 @@ void RenderWindow::onMouseMove( wxMouseEvent &event )
     {
         m_shapesManager->setPaddleMouseX( static_cast<float>( event.GetX() ) );
     }
+    if ( m_mouseLockArmed )
+        syncMouseLock( GetClientRect().Contains( event.GetPosition() ) );
     event.Skip();
+}
+
+void RenderWindow::onMouseEnter( wxMouseEvent &event )
+{
+    if ( m_mouseLockArmed )
+        syncMouseLock( GetClientRect().Contains( event.GetPosition() ) );
+    event.Skip();
+}
+
+// Classic LMB: launch a new round, release Mag-Lock in RUN, resume from stasis (PAUSE).
+void RenderWindow::onLeftDown( wxMouseEvent &event )
+{
+    const bool inside = GetClientRect().Contains( event.GetPosition() );
+    const InputPolicy::LeftClickAction action = InputPolicy::resolveLeftClickAction(
+        toInputPhase( m_state ), inside, m_shapesManager && m_shapesManager->hasMagLockedBalls() );
+
+    switch ( action )
+    {
+        case InputPolicy::LeftClickAction::LaunchRound:
+        case InputPolicy::LeftClickAction::ResumeFromPause:
+            SetFocus();
+            triggerLaunch();
+        break;
+
+        case InputPolicy::LeftClickAction::ReleaseMagLock:
+            if ( m_shapesManager->releaseMagLockedBalls() && m_soundManager )
+                m_soundManager->playMagRelease();
+            Refresh( false );
+            wxWakeUpIdle();
+        break;
+
+        // LeftClickAction::None (not spelled here: X11 <GL/glxew.h> defines a None macro).
+        default:
+            event.Skip();
+        break;
+    }
 }
 
 void RenderWindow::onKeyPressed( wxKeyEvent &event )
@@ -913,6 +1151,7 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
         }
         if ( enabled )
             m_hudStatus.clearTransient();
+        syncMouseLock();
         Refresh( false );
         wxWakeUpIdle();
         return;
@@ -932,7 +1171,7 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
         case State::HELP:
             if ( event.GetKeyCode() == WXK_ESCAPE )
             {
-                m_state = m_prevState;
+                setState( m_prevState );
                 resetSimulationTiming();
                 if ( m_soundManager )
                     m_soundManager->playMusic( m_currentLevel );
@@ -974,7 +1213,7 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
 
                     m_textRenderer->selectFontType( TextRendererFont::OLD );
                     m_textRenderer->switchToHelpState();
-                    m_state = State::HELP;
+                    setState( State::HELP );
                     if ( m_soundManager )
                         m_soundManager->playHelpMusic();
                     Refresh( false );
@@ -1005,7 +1244,7 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
                 m_stageIncidents = 0;
                 if ( m_shapesManager )
                     m_shapesManager->setStageIncidents( 0 );
-                m_state = State::NEWROUND;
+                setState( State::NEWROUND );
                 resetSimulationTiming();
                 QueueEvent( new wxCommandEvent( wxEVT_RESET ) );
                 wxWakeUpIdle();
@@ -1035,6 +1274,7 @@ void RenderWindow::onKillFocus( wxFocusEvent &event )
 {
     if ( m_mediaManager )
         m_mediaManager->cancelSkipHold();
+    pauseForDeactivation();
     event.Skip();
 }
 
@@ -1111,7 +1351,7 @@ void RenderWindow::onRoundCompleted( wxCommandEvent &event )
     m_roundFinishedAwaitingNext = false;
     m_highSpeedTriggeredInRound = false;
     m_soundManager->playLevelComplete();
-    m_state = State::NEWROUND;
+    setState( State::NEWROUND );
     resetSimulationTiming();
 
     render();
@@ -1140,7 +1380,7 @@ void RenderWindow::onBallLost( wxCommandEvent &event )
     m_soundManager->playBallLost();
     // Deferred while BallLost.wav plays; cancelled if the next launch starts first.
     m_soundManager->playCuratorVoice( CuratorVoiceId::Breach );
-    m_state = State::NEWROUND;
+    setState( State::NEWROUND );
     resetSimulationTiming();
 
     render();
@@ -1165,7 +1405,7 @@ void RenderWindow::onStageFinished( wxCommandEvent& )
     m_highSpeedTriggeredInRound = false;
     m_textRenderer->selectFontType( TextRendererFont::OLD );
     m_textRenderer->switchToFinishState( ++m_stage, m_stageIncidents );
-    m_state = State::FINISHED;
+    setState( State::FINISHED );
     resetSimulationTiming();
     if ( m_soundManager )
     {
