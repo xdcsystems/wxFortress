@@ -65,6 +65,8 @@ class SoundManager final : private NonCopyable
         void playCuratorVoice( CuratorVoiceId id );
         void stopCuratorVoice();
         bool isCuratorVoicePlaying() const;
+        // New level / new game: re-arms per-round voice budgets (keeps cooldowns and pending).
+        void resetCuratorVoiceRound() noexcept { m_voiceGate.onNewRound(); }
         // Launch siren, countdown, level fanfare or breach jingle: voices wait or are dropped.
         bool isBlockingSfxPlaying() const;
 

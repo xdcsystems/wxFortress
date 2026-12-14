@@ -98,6 +98,7 @@ class RenderWindow final : public wxGLCanvas
         void resetSimulationTiming();
         void startBioCurator();
         void tickBioCurator( double dtSec );
+        void publishBioCuratorSnapshot();
 
         // Private data
         std::unique_ptr<wxGLContext> m_context;

@@ -46,11 +46,12 @@ namespace CuratorVoice
         double perClipCooldownSec;
         bool deferIfBlocked;  // queue (1 slot) instead of dropping while a blocking SFX plays
         double pendingTtlSec; // how long a deferred clip may wait before it is discarded
+        std::uint8_t maxPlaysPerRound; // 0 = unlimited; reset by GateState::onNewRound()
     };
 
     struct Config
     {
-        double globalCooldownSec { 4.5 };
+        double globalCooldownSec { 6.0 };
         double robotToggleCooldownSec { 0.4 };
         double maxDtSec { 0.1 };
     };
@@ -63,16 +64,16 @@ namespace CuratorVoice
     };
 
     inline constexpr std::array<ClipSpec, kCount> kClipSpecs { {
-        { "curator_robot_on.ogg", Priority::High, 0.4, false, 0.0 },
-        { "curator_robot_off.ogg", Priority::High, 0.4, false, 0.0 },
-        { "curator_escalation.ogg", Priority::Telemetry, 4.0, false, 0.0 },
-        { "curator_plasma_peak.ogg", Priority::Telemetry, 10.0, false, 0.0 },
-        { "curator_vector_cut.ogg", Priority::Telemetry, 10.0, false, 0.0 },
-        { "curator_protocol_risk.ogg", Priority::Telemetry, 10.0, false, 0.0 },
-        { "curator_breach.ogg", Priority::High, 4.0, true, 4.5 },
-        { "curator_stage_nominal.ogg", Priority::Critical, 0.0, true, 6.5 },
-        { "curator_stage_stable.ogg", Priority::Critical, 0.0, true, 6.5 },
-        { "curator_stage_recalibrate.ogg", Priority::Critical, 0.0, true, 6.5 },
+        { "curator_robot_on.ogg", Priority::High, 0.4, false, 0.0, 0u },
+        { "curator_robot_off.ogg", Priority::High, 0.4, false, 0.0, 0u },
+        { "curator_escalation.ogg", Priority::Telemetry, 4.0, false, 0.0, 0u },
+        { "curator_plasma_peak.ogg", Priority::Telemetry, 10.0, false, 0.0, 0u },
+        { "curator_vector_cut.ogg", Priority::Telemetry, 10.0, false, 0.0, 0u },
+        { "curator_protocol_risk.ogg", Priority::Telemetry, 30.0, false, 0.0, 1u },
+        { "curator_breach.ogg", Priority::High, 4.0, true, 4.5, 0u },
+        { "curator_stage_nominal.ogg", Priority::Critical, 0.0, true, 6.5, 0u },
+        { "curator_stage_stable.ogg", Priority::Critical, 0.0, true, 6.5, 0u },
+        { "curator_stage_recalibrate.ogg", Priority::Critical, 0.0, true, 6.5, 0u },
     } };
 
     inline constexpr std::size_t indexOf( Id id ) noexcept
@@ -105,10 +106,23 @@ namespace CuratorVoice
         double pendingTtlRemaining { 0.0 };
         Priority activePriority { Priority::Telemetry };
         Id activeId { Id::Count }; // last clip started (meaningful while the voice plays)
+        std::array<std::uint8_t, kCount> roundPlayCount {}; // committed plays in this round
 
         void reset() noexcept
         {
             *this = GateState {};
+        }
+
+        // New level / new game: re-arms the per-round budgets only. A deferred clip (e.g. the
+        // Breach line queued right before the retry load) and all cooldowns are kept.
+        void onNewRound() noexcept
+        {
+            roundPlayCount.fill( 0u );
+        }
+
+        bool roundCapAllows( Id id, const ClipSpec& spec ) const noexcept
+        {
+            return spec.maxPlaysPerRound == 0u || roundPlayCount[ indexOf( id ) ] < spec.maxPlaysPerRound;
         }
 
         void cancelPending() noexcept
@@ -144,6 +158,9 @@ namespace CuratorVoice
                 return Decision::Drop;
             const ClipSpec& spec = specFor( id );
 
+            // Budget first: a capped clip must never displace an already pending one.
+            if ( !roundCapAllows( id, spec ) )
+                return Decision::Drop;
             if ( blockingSfxPlaying )
                 return deferOrDrop( id, spec );
             if ( !cooldownAllows( id, spec ) )
@@ -203,6 +220,8 @@ namespace CuratorVoice
 
             bool cooldownAllows( Id id, const ClipSpec& spec ) const noexcept
             {
+                if ( !roundCapAllows( id, spec ) )
+                    return false;
                 const double clipCd = clipCooldownRemaining[ indexOf( id ) ];
                 switch ( spec.priority )
                 {
@@ -239,6 +258,9 @@ namespace CuratorVoice
                 activePriority = spec.priority;
                 activeId = id;
                 clipCooldownRemaining[ indexOf( id ) ] = spec.perClipCooldownSec;
+                std::uint8_t& plays = roundPlayCount[ indexOf( id ) ];
+                if ( plays < 255u )
+                    ++plays;
                 if ( isRobotToggle( id ) )
                     globalCooldownRemaining = ( std::max )( globalCooldownRemaining, cfg.robotToggleCooldownSec );
                 if ( spec.priority == Priority::Telemetry || id == Id::Breach )

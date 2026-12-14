@@ -266,3 +266,39 @@ TEST( AiProtocolsTest, AdaptiveSelectorHudPriorityAndRobotPrimaryFallback )
     hud.showTransient( "PROTOCOL: PIERCE", 2.0 );
     EXPECT_EQ( hud.resolveZone2( true, 50u, 100u, "PIERCE 4S" ).text, "PROTOCOL: PIERCE" );
 }
+
+TEST( AiProtocolsTest, RiskyActiveTracksPierceOverheatAndLimiterOnly )
+{
+    using AiProtocols::ProtocolKind;
+    AiProtocols::ActiveState st {};
+    EXPECT_FALSE( st.isRiskyActive() );
+
+    st.activate( ProtocolKind::Split );
+    EXPECT_FALSE( st.isRiskyActive() );
+    st.activate( ProtocolKind::MagLock );
+    EXPECT_FALSE( st.isRiskyActive() );
+
+    st.activate( ProtocolKind::OverheatPierce );
+    EXPECT_TRUE( st.isRiskyActive() );
+    // Pierce -> Overheat penalty is still risky.
+    for ( int i = 0; i < 110; ++i )
+        st.step( 0.05f );
+    EXPECT_FALSE( st.isPierceActive() );
+    EXPECT_TRUE( st.isOverheatActive() );
+    EXPECT_TRUE( st.isRiskyActive() );
+    for ( int i = 0; i < 70; ++i )
+        st.step( 0.05f );
+    EXPECT_FALSE( st.isOverheatActive() );
+    EXPECT_FALSE( st.isRiskyActive() );
+
+    st.activate( ProtocolKind::LimiterOff );
+    EXPECT_TRUE( st.isRiskyActive() );
+    for ( int i = 0; i < 170; ++i )
+        st.step( 0.05f );
+    EXPECT_FALSE( st.isLimiterActive() );
+    EXPECT_FALSE( st.isRiskyActive() ); // expired
+
+    st.reset();
+    st.limiterRemainingSec = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FALSE( st.isRiskyActive() );
+}

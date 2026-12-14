@@ -92,7 +92,7 @@ namespace Shapes
                 bool magLocked { false };
                 float magOffsetX { 0.0f };
                 float robotHoldSec { 0.0f };
-                float limiterSavedSpeed { 0.0f };
+                float baseSpeed { 0.0f }; // canonical speed (no LimiterOff boost, no Bio-AI scale)
             };
 
             // Helper functions
@@ -101,8 +101,8 @@ namespace Shapes
             Physics::Aabb updateBallPosition( const Physics::Aabb& boardBounds, bool syncPrev = false );
             void activateProtocol( AiProtocols::ProtocolKind kind );
             void syncPhysBricksFromBricks();
-            bool curatorHintsAllowed() const noexcept;
-            float curatorPreferredRedTargetX() const;
+            float targetBioSpeedScale() const noexcept;
+            void applyBallEffectiveSpeed( BallInstance& b ) noexcept;
             StageDirector::StageProfile curatorStageProfile() const noexcept;
             void stepCuratorCounters( float dtSec, unsigned int bricksDestroyed ) noexcept;
 
@@ -139,6 +139,7 @@ namespace Shapes
             float m_curatorBrickRate { 0.0f };       // EMA of bricks destroyed per second
             float m_curatorSkillShotImpulse { 0.0f }; // 1 on a Skill Shot, decays over ~2 s
             float m_curatorBreachImpulse { 0.0f };    // 1 on a breach, decays over ~3 s of play
+            float m_appliedBioSpeedScale { 1.0f };    // Bio-AI flow scale, stepped on paddle contacts only
 
             Physics::ArenaConfig m_arenaCfg {};
             std::vector<BallInstance> m_balls;

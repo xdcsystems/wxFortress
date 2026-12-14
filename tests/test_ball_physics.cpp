@@ -366,3 +366,125 @@ TEST_F( BallPhysicsTest, FastHorizontalPaddleSweepCatchesBallWithoutTunneling )
     EXPECT_TRUE( evSide.hitPaddle );
     EXPECT_FALSE( detail::resolveOverlapCircleAabb( sideBall.center, sideBall.radius, sidePaddleEnd ).hit );
 }
+
+TEST_F( BallPhysicsTest, BioSpeedContactStep_PeakImmunityAndNonFiniteSafe )
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // At most +/-0.08 per paddle contact.
+    EXPECT_NEAR( stepBioSpeedScaleOnContact( 1.0f, 0.78f, true ), 0.92f, 1e-6f );
+    EXPECT_NEAR( stepBioSpeedScaleOnContact( 1.0f, 1.12f, true ), 1.08f, 1e-6f );
+    EXPECT_NEAR( stepBioSpeedScaleOnContact( 1.0f, 1.05f, true ), 1.05f, 1e-6f );
+    float s = 1.0f;
+    for ( int i = 0; i < 10; ++i )
+    {
+        const float next = stepBioSpeedScaleOnContact( s, 0.78f, true );
+        EXPECT_LE( std::fabs( next - s ), kBioSpeedMaxStepPerBounce + 1e-6f );
+        s = next;
+    }
+    EXPECT_NEAR( s, kBioSpeedScaleMin, 1e-6f );
+
+    // Peak immunity: no downward damping (Skill Shot / LimiterOff), upward still allowed.
+    EXPECT_EQ( stepBioSpeedScaleOnContact( 1.04f, 0.80f, false ), 1.04f );
+    EXPECT_NEAR( stepBioSpeedScaleOnContact( 0.90f, 1.10f, false ), 0.98f, 1e-6f );
+
+    // Non-finite inputs are neutral (1.0), results always inside the bounds.
+    EXPECT_EQ( sanitizeBioSpeedScale( nan ), 1.0f );
+    EXPECT_EQ( sanitizeBioSpeedScale( inf ), 1.0f );
+    EXPECT_EQ( sanitizeBioSpeedScale( -inf ), 1.0f );
+    EXPECT_EQ( sanitizeBioSpeedScale( 5.0f ), kBioSpeedScaleMax );
+    EXPECT_EQ( sanitizeBioSpeedScale( 0.1f ), kBioSpeedScaleMin );
+    EXPECT_EQ( stepBioSpeedScaleOnContact( nan, nan, true ), 1.0f );
+    EXPECT_NEAR( stepBioSpeedScaleOnContact( nan, 0.5f, true ), 0.92f, 1e-6f );
+    EXPECT_NEAR( stepBioSpeedScaleOnContact( 1.0f, 0.5f, true, nan ), 0.92f, 1e-6f );
+    EXPECT_NEAR( stepBioSpeedScaleOnContact( 1.0f, 0.5f, true, -1.0f ), 0.92f, 1e-6f );
+    for ( const float cur : { nan, inf, -inf, 0.0f, 0.78f, 1.0f, 1.12f, 3.0f } )
+    {
+        for ( const float tgt : { nan, inf, -inf, 0.0f, 0.78f, 1.0f, 1.12f, 3.0f } )
+        {
+            for ( const bool down : { false, true } )
+            {
+                const float r = stepBioSpeedScaleOnContact( cur, tgt, down );
+                EXPECT_TRUE( std::isfinite( r ) );
+                EXPECT_GE( r, kBioSpeedScaleMin );
+                EXPECT_LE( r, kBioSpeedScaleMax );
+            }
+        }
+    }
+}
+
+TEST_F( BallPhysicsTest, CanonicalSpeed_NoClampInversionOrLimiterDrift )
+{
+    const float minS = cfg.minSpeed;
+    const float maxS = cfg.maxSpeed;
+    constexpr float kCap = 580.0f;
+    constexpr float kFloor = 187.5f;
+
+    // Exact identity at 1.0 without LimiterOff.
+    for ( const float base : { 60.0f, 187.5f, 233.3f, 360.0f, 520.0f } )
+        EXPECT_EQ( effectiveBallSpeed( base, false, 1.0f, minS, maxS, kCap, kFloor ), base );
+
+    // L1 molasses floor: damping never drops below min(base, 187.5).
+    EXPECT_FLOAT_EQ( effectiveBallSpeed( 187.5f, false, 0.78f, minS, maxS, kCap, kFloor ), 187.5f );
+    EXPECT_FLOAT_EQ( effectiveBallSpeed( 200.0f, false, 0.78f, minS, maxS, kCap, kFloor ), 187.5f );
+    EXPECT_FLOAT_EQ( effectiveBallSpeed( 150.0f, false, 0.78f, minS, maxS, kCap, kFloor ), 150.0f );
+    EXPECT_NEAR( effectiveBallSpeed( 360.0f, false, 0.78f, minS, maxS, kCap, kFloor ), 280.8f, 1e-3f );
+    EXPECT_NEAR( effectiveBallSpeed( 360.0f, false, 1.12f, minS, maxS, kCap, kFloor ), 403.2f, 1e-3f );
+
+    // LimiterOff: forward boost from the canonical base (x1.18, cap 580) then the Bio-AI scale.
+    EXPECT_NEAR( effectiveBallSpeed( 300.0f, true, 1.0f, minS, maxS, kCap, kFloor ), 354.0f, 1e-3f );
+    EXPECT_NEAR( effectiveBallSpeed( 520.0f, true, 1.0f, minS, maxS, kCap, kFloor ), 580.0f, 1e-3f );
+    EXPECT_NEAR( effectiveBallSpeed( 300.0f, true, 1.12f, minS, maxS, kCap, kFloor ), 354.0f * 1.12f, 1e-2f );
+
+    // Zero drift: sweeping the scale and toggling LimiterOff never changes what base maps to.
+    const float base = 333.0f;
+    const float ref = effectiveBallSpeed( base, false, 1.0f, minS, maxS, kCap, kFloor );
+    const float refLim = effectiveBallSpeed( base, true, 1.0f, minS, maxS, kCap, kFloor );
+    float scale = 1.0f;
+    for ( int i = 0; i < 400; ++i )
+    {
+        const float target = ( ( i / 7 ) % 2 == 0 ) ? 0.78f : 1.12f;
+        scale = stepBioSpeedScaleOnContact( scale, target, true );
+        const bool limiter = ( i % 5 ) < 2;
+        const float eff = effectiveBallSpeed( base, limiter, scale, minS, maxS, kCap, kFloor );
+        EXPECT_TRUE( std::isfinite( eff ) );
+        EXPECT_GE( eff, minS );
+        EXPECT_LE( eff, maxS );
+    }
+    EXPECT_EQ( effectiveBallSpeed( base, false, 1.0f, minS, maxS, kCap, kFloor ), ref );
+    EXPECT_EQ( effectiveBallSpeed( base, true, 1.0f, minS, maxS, kCap, kFloor ), refLim );
+    EXPECT_NEAR( ref, base, 0.0f );
+
+    // Arena caps.
+    EXPECT_EQ( effectiveBallSpeed( 5000.0f, false, 1.12f, minS, 600.0f, kCap, kFloor ), 600.0f );
+    EXPECT_EQ( effectiveBallSpeed( 10.0f, false, 0.78f, 60.0f, maxS, kCap, kFloor ), 60.0f );
+    EXPECT_EQ( effectiveBallSpeed( std::numeric_limits<float>::quiet_NaN(), false, 1.0f, 60.0f, maxS, kCap, kFloor ), 60.0f );
+    EXPECT_EQ( effectiveBallSpeed( 300.0f, false, std::numeric_limits<float>::quiet_NaN(), minS, maxS, kCap, kFloor ), 300.0f );
+    // Inverted / non-finite arena bounds never trigger std::clamp UB.
+    EXPECT_TRUE( std::isfinite( effectiveBallSpeed( 300.0f, true, 1.1f, 500.0f, 100.0f, kCap, kFloor ) ) );
+    EXPECT_TRUE( std::isfinite( effectiveBallSpeed( 300.0f, true, 1.1f, std::numeric_limits<float>::quiet_NaN(),
+                                                    std::numeric_limits<float>::infinity(), kCap, kFloor ) ) );
+}
+
+TEST_F( BallPhysicsTest, PredictLandingX_InvariantUnderBioSpeedScale )
+{
+    std::vector<BrickItem> bricks;
+    for ( int c = 0; c < 6; ++c )
+        bricks.push_back( { Aabb { 60.0f + 120.0f * static_cast<float>( c ), 500.0f, 60.0f, 20.0f }, true } );
+
+    for ( const Vec2 dir : { Vec2 { 0.35f, -0.94f }, Vec2 { -0.8f, -0.6f }, Vec2 { 0.0f, -1.0f } } )
+    {
+        BallState ref { { 410.0f, 380.0f }, 8.0f, dir * 300.0f };
+        const float paddleTopY = paddle.top() + ref.radius;
+        const float landRef = predictBallLandingX( ref, paddleTopY, cfg );
+        const float aimRef = computeRobotTargetX( ref, paddle, bricks, cfg, 0 );
+        for ( const float bio : { 0.78f, 1.0f, 1.12f } )
+        {
+            BallState b = ref;
+            b.vel = normalizeSafe( ref.vel ) * effectiveBallSpeed( 300.0f, false, bio, cfg.minSpeed, cfg.maxSpeed, 580.0f, 187.5f );
+            EXPECT_NEAR( predictBallLandingX( b, paddleTopY, cfg ), landRef, 1e-3f );
+            EXPECT_NEAR( computeRobotTargetX( b, paddle, bricks, cfg, 0 ), aimRef, 1e-3f );
+        }
+    }
+}

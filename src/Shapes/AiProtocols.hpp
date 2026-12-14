@@ -44,6 +44,8 @@ namespace AiProtocols
     inline constexpr float kLimiterOffDurationSec = 8.0f;
     inline constexpr float kLimiterSpeedMultiplier = 1.18f;
     inline constexpr float kLimiterMaxSpeed = 580.0f;
+    static_assert( kLimiterSpeedMultiplier == Shapes::Physics::kBioLimiterSpeedMultiplier,
+                   "Shapes::Physics::effectiveBallSpeed must mirror the LimiterOff multiplier" );
 
     struct ProtocolCapsule
     {
@@ -103,6 +105,12 @@ namespace AiProtocols
         bool isLimiterActive() const noexcept
         {
             return std::isfinite( limiterRemainingSec ) && limiterRemainingSec > 0.0f;
+        }
+
+        // True while any risky protocol (or its Overheat penalty) is running.
+        bool isRiskyActive() const noexcept
+        {
+            return isPierceActive() || isOverheatActive() || isLimiterActive();
         }
 
         unsigned int scoreMultiplier() const noexcept
