@@ -2,6 +2,7 @@
 
 #include "Common/NonCopyable.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -44,7 +45,7 @@ namespace Shapes
 
 
             void run( bool bNewRound = false );
-            void pause() { m_state = State::PAUSED; m_smoothedPaddleVelX = 0.0f; }
+            void pause() { m_state = State::PAUSED; m_smoothedPaddleVelX = 0.0f; clearPaddleKeys(); }
             void stop();
 
             bool isRunning() const { return m_state == State::RUN; }
@@ -76,6 +77,10 @@ namespace Shapes
 
             void update( double deltaTimeSec, int remainingSteps = 1 );
             void setPaddleMouseX( float mouseX );
+            // Arrow key state fed from key events (avoids a per-tick wxGetKeyState() X11 round trip).
+            void setPaddleKeyLeft( bool held ) noexcept { m_keyLeftHeld = held; }
+            void setPaddleKeyRight( bool held ) noexcept { m_keyRightHeld = held; }
+            void clearPaddleKeys() noexcept { m_keyLeftHeld = false; m_keyRightHeld = false; }
             void setRenderAlpha( float alpha );
             void syncPreviousState();
             void renderFrame();
@@ -128,6 +133,8 @@ namespace Shapes
             bool m_isRoundCompleted { false };
             bool m_hasMouseTarget { false };
             float m_mouseTargetX { 0.0f };
+            bool m_keyLeftHeld { false };
+            bool m_keyRightHeld { false };
 
             Resonance::State m_resonance {};
             Resonance::PaddleRecoil m_paddleRecoil {};
@@ -165,6 +172,8 @@ namespace Shapes
             std::size_t m_particleOrbCursor { 0u };
             std::vector<Physics::BallState> m_robotBallScratch;
             std::vector<Physics::BrickItem> m_physBricks;
+            bool m_physBricksDirty { true };     // m_physBricks must be rebuilt from m_bricks
+            std::vector<uint8_t> m_lostFlags;    // per-tick scratch, reused to avoid allocations
 
             wxEvtHandler* m_eventHandler { nullptr };
 

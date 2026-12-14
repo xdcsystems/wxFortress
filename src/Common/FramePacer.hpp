@@ -62,13 +62,18 @@ namespace FramePacing
         if ( st.paceExternally )
             return elapsedSec >= cfg.minExternalStepSec;
 
-        return elapsedSec >= std::max( 0.001, st.nominalPeriodSec - 0.0005 );
+        return elapsedSec >= ( std::max )( 0.001, st.nominalPeriodSec - 0.0005 );
     }
 
-    /** Computes bounded idle sleep duration in milliseconds while waiting for the next frame. */
+    /**
+     * Computes bounded idle sleep duration in milliseconds while waiting for the next frame.
+     * While externally paced the sleep is capped at 1 ms: the present / compositor sync owns the
+     * cadence, and longer sleeps would stretch a non-blocking frame towards the refresh period and
+     * mask a VSync that does not block (see recordSyncDuration()).
+     */
     inline unsigned long computeSleepMs( const State& st, double elapsedSec )
     {
-        if ( !std::isfinite( elapsedSec ) )
+        if ( !std::isfinite( elapsedSec ) || st.paceExternally )
             return 1UL;
 
         const double remainingMs = ( st.nominalPeriodSec - elapsedSec ) * 1000.0 - 1.0;
@@ -106,13 +111,35 @@ namespace FramePacing
         return std::clamp( rawDtSec, 0.0, cfg.maxDtSec );
     }
 
-    /** Tracks consecutive non-blocking presents to fall back cleanly to software pacing. */
-    inline void recordSyncDuration( State& st, bool syncSucceeded, double syncWaitMs, const Config& cfg = {} )
+    /**
+     * Tracks consecutive non-blocking presents to fall back cleanly to software pacing.
+     *
+     * Entering external pacing (false -> true) requires a present that actually blocked for at least
+     * cfg.fastSyncThresholdMs. Once external pacing is active, it is also held when the whole frame took
+     * at least 70% of the nominal refresh period (frameElapsedMs): a working compositor sync on a
+     * 120/144/240 Hz display, or after a heavy frame on 60 Hz, legitimately waits less than the threshold.
+     * frameElapsedMs alone never enables external pacing, so software pacing with VSync disabled in the
+     * driver cannot flip-flop. Pass a negative frameElapsedMs (the default) to ignore it; callers
+     * must do so when the frame was stretched by an idle sleep, which says nothing about VSync.
+     */
+    inline void recordSyncDuration(
+        State& st,
+        bool syncSucceeded,
+        double syncWaitMs,
+        const Config& cfg = {},
+        double frameElapsedMs = -1.0 )
     {
         if ( syncSucceeded && std::isfinite( syncWaitMs ) && syncWaitMs >= cfg.fastSyncThresholdMs )
         {
             st.fastSyncStreak = 0;
             st.paceExternally = true;
+            return;
+        }
+
+        if ( st.paceExternally && syncSucceeded && std::isfinite( frameElapsedMs ) &&
+             frameElapsedMs >= 0.70 * st.nominalPeriodSec * 1000.0 )
+        {
+            st.fastSyncStreak = 0;
             return;
         }
 
@@ -166,7 +193,7 @@ namespace FramePacing
         st.accumulatorSec += std::clamp( frameDtSec, 0.0, maxFrame );
 
         int steps = 0;
-        const int maxSteps = std::max( 1, cfg.maxStepsPerFrame );
+        const int maxSteps = ( std::max )( 1, cfg.maxStepsPerFrame );
         while ( st.accumulatorSec >= cfg.fixedDtSec && steps < maxSteps )
         {
             st.accumulatorSec -= cfg.fixedDtSec;

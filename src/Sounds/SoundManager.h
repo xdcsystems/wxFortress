@@ -4,6 +4,7 @@
 
 #include <array>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <AL/al.h>
@@ -13,6 +14,7 @@
 #include "MusicGain.hpp"
 
 #if defined( _DEBUG ) && SKIP_AL_CHECKS == 0
+#include <iostream>
 //OpenAL error checking
 #define OpenAL_ErrorCheck( message )                                                              \
     {                                                                                             \
@@ -22,9 +24,13 @@
             std::cerr << "OpenAL Error: " << error << " with call for " << #message << std::endl; \
         }                                                                                         \
     }
-#define alec( FUNCTION_CALL ) \
-    FUNCTION_CALL;            \
-    OpenAL_ErrorCheck( FUNCTION_CALL )
+// do { } while ( 0 ): one statement, safe as the body of an unbraced if / else.
+#define alec( FUNCTION_CALL )                   \
+    do                                          \
+    {                                           \
+        FUNCTION_CALL;                          \
+        OpenAL_ErrorCheck( FUNCTION_CALL )      \
+    } while ( 0 )
 #else
 #define alec( stmt ) stmt
 #endif
@@ -60,8 +66,9 @@ class SoundManager final : private NonCopyable
         void playProtocolActivate( bool isRisky );
         void playMagRelease();
 
-        // Curator voice announcements (dedicated non-looping source, lazily decoded OGG clips,
-        // priority / cooldown gate in CuratorVoice.hpp). A missing clip is skipped silently.
+        // Curator voice announcements (dedicated non-looping source, OGG clips decoded once in init()
+        // so the first line never stalls the game loop, priority / cooldown gate in CuratorVoice.hpp).
+        // A missing / corrupt clip is skipped silently and never consumes cooldown or round budget.
         void playCuratorVoice( CuratorVoiceId id );
         void stopCuratorVoice();
         bool isCuratorVoicePlaying() const;
@@ -122,6 +129,7 @@ class SoundManager final : private NonCopyable
 
         // Declared in strict teardown reverse order: context destroyed before device;
         // ~SoundManager() deletes all sources/buffers before member destructors run.
+        std::once_flag m_initOnce;
         std::unique_ptr<ALCdevice, AlDeviceDeleter> m_device;
         std::unique_ptr<ALCcontext, AlContextDeleter> m_context;
         ALuint m_monoSoundBuffer { 0 };

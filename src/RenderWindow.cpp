@@ -15,6 +15,10 @@
     #include <wx/stdpaths.h>
 #endif
 
+#if wxUSE_DISPLAY
+    #include <wx/display.h>
+#endif
+
 #include <GL/glew.h>
 
 #if defined( _WIN32 )
@@ -64,6 +68,7 @@ BEGIN_EVENT_TABLE( RenderWindow, wxGLCanvas )
     EVT_KILL_FOCUS( RenderWindow::onKillFocus )
     EVT_MOTION( RenderWindow::onMouseMove )
     EVT_ENTER_WINDOW( RenderWindow::onMouseEnter )
+    EVT_LEAVE_WINDOW( RenderWindow::onMouseLeave )
     EVT_LEFT_DOWN( RenderWindow::onLeftDown )
     EVT_LEFT_DCLICK( RenderWindow::onLeftDown )
     EVT_SIZE( RenderWindow::onSize )
@@ -134,16 +139,43 @@ void RenderWindow::ensureContextCurrent()
 #if defined( _WIN32 )
     if ( wglGetCurrentContext() == m_context->GetGLRC() && wglGetCurrentDC() == GetHDC() )
         return;
+#elif ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+    // Skip the redundant glXMakeCurrent round trip when this context is already bound. wxGLContext
+    // does not expose its GLXContext on X11, so the one bound by our last SetCurrent() is remembered.
+    const GLXContext current = glXGetCurrentContext();
+    const GLXDrawable drawable = glXGetCurrentDrawable();
+    if ( current != nullptr && drawable != 0 &&
+         static_cast<const void*>( current ) == m_boundGlxContext &&
+         static_cast<unsigned long>( drawable ) == m_boundGlxDrawable )
+        return;
+    if ( SetCurrent( *m_context ) )
+    {
+        cacheBoundGlxContext();
+        return;
+    }
+    m_boundGlxContext = nullptr;
+    m_boundGlxDrawable = 0;
+    return;
 #endif
     SetCurrent( *m_context );
 }
 
-void RenderWindow::configureSwapAndPacing()
+#if ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+// Remembers what our successful SetCurrent() bound, for ensureContextCurrent().
+void RenderWindow::cacheBoundGlxContext()
+{
+    m_boundGlxContext = static_cast<const void*>( glXGetCurrentContext() );
+    m_boundGlxDrawable = static_cast<unsigned long>( glXGetCurrentDrawable() );
+}
+#endif
+
+// Queries the refresh period of the display hosting this window (DWM on Win32, wxDisplay elsewhere).
+// Called on swap setup and after every host move, so a monitor with another refresh rate is picked up.
+void RenderWindow::refreshNominalDisplayPeriod()
 {
 #if defined( _WIN32 )
     BOOL dwmEnabled = FALSE;
-    m_useDwmPacing = SUCCEEDED( DwmIsCompositionEnabled( &dwmEnabled ) ) && dwmEnabled == TRUE;
-    if ( m_useDwmPacing )
+    if ( SUCCEEDED( DwmIsCompositionEnabled( &dwmEnabled ) ) && dwmEnabled == TRUE )
     {
         DWM_TIMING_INFO ti {};
         ti.cbSize = sizeof( ti );
@@ -156,7 +188,28 @@ void RenderWindow::configureSwapAndPacing()
                 m_framePacer,
                 static_cast<double>( ti.qpcRefreshPeriod ) / static_cast<double>( freq.QuadPart ) );
         }
+    }
+#elif wxUSE_DISPLAY
+    // wxNOT_FOUND (e.g. headless Xvfb) keeps the current period instead of asserting.
+    const int dispIdx = wxDisplay::GetFromWindow( this );
+    if ( dispIdx != wxNOT_FOUND )
+    {
+        const int hz = wxDisplay( static_cast<unsigned>( dispIdx ) ).GetCurrentMode().refresh;
+        if ( hz >= 24 && hz <= 360 )
+            FramePacing::setNominalPeriodSec( m_framePacer, 1.0 / static_cast<double>( hz ) );
+    }
+#endif
+}
 
+void RenderWindow::configureSwapAndPacing()
+{
+    refreshNominalDisplayPeriod();
+
+#if defined( _WIN32 )
+    BOOL dwmEnabled = FALSE;
+    m_useDwmPacing = SUCCEEDED( DwmIsCompositionEnabled( &dwmEnabled ) ) && dwmEnabled == TRUE;
+    if ( m_useDwmPacing )
+    {
         // Let DwmFlush() own VBlank pacing to avoid ATI WDDM 1.1 SwapBuffers(interval=1) stalls.
         if ( wglSwapIntervalEXT )
             wglSwapIntervalEXT( 0 );
@@ -399,6 +452,7 @@ void RenderWindow::resetSimulationTiming()
 {
     if ( m_timer )
         m_timer->start();
+    m_sleptSinceLastStep = false;
     FramePacing::resetFrameTiming( m_framePacer );
     FramePacing::resetFixedStep( m_fixedStep );
     if ( m_shapesManager )
@@ -451,6 +505,8 @@ void RenderWindow::triggerLaunch()
 void RenderWindow::stop()
 {
     releaseMouseLock();
+    if ( m_shapesManager )
+        m_shapesManager->clearPaddleKeys();
     m_isRunning = false;
     m_impactFeedback.reset();
     m_hudStatus.clearTransient();
@@ -622,8 +678,34 @@ bool RenderWindow::applyMouseLock()
     if ( ( clipped.right - clipped.left ) < InputPolicy::kMinLockExtentPx ||
          ( clipped.bottom - clipped.top ) < InputPolicy::kMinLockExtentPx )
         return false;
+
+    // Keep the cursor off the outer window border and the control panel seam.
+    if ( ( clipped.right - clipped.left ) >= InputPolicy::kMinLockExtentPx + 2 )
+    {
+        ++clipped.left;
+        --clipped.right;
+    }
+
+    // Active play reads only the X coordinate: pin Y to a thin rail inside the lower chamber (above
+    // the paddle), so vertical sweeps never reach the title bar or the taskbar.
+    const LONG height = clipped.bottom - clipped.top;
+    if ( height >= 40 )
+    {
+        LONG railY = clipped.top + ( height * 3 ) / 4;
+        railY = ( std::max )( railY, static_cast<LONG>( clipped.top + 16 ) );
+        railY = ( std::min )( railY, static_cast<LONG>( clipped.bottom - 16 ) );
+        clipped.top = railY - 2;
+        clipped.bottom = railY + 2;
+    }
+    else if ( height >= 4 )
+    {
+        ++clipped.top;
+        --clipped.bottom;
+    }
+
     if ( !::ClipCursor( &clipped ) )
         return false;
+    m_activeClipRect = clipped;
     #endif
     if ( !m_mouseLocked )
         SetCursor( wxCursor( wxCURSOR_BLANK ) );
@@ -643,6 +725,7 @@ void RenderWindow::releaseMouseLock()
 #if !defined( WXFORTRESS_TESTING )
     #if defined( _WIN32 )
         ::ClipCursor( nullptr );
+        m_activeClipRect = RECT {};
     #endif
         SetCursor( wxNullCursor );
 #endif
@@ -651,9 +734,41 @@ void RenderWindow::releaseMouseLock()
     m_mouseLockArmed = false;
 }
 
+// Self-healing lock: Windows may silently drop or widen the ClipCursor rect (UAC prompt, Ctrl+Alt+Del,
+// another app calling ClipCursor) without any focus event while m_mouseLocked stays true.
+void RenderWindow::ensureMouseClipIntact()
+{
+#if defined( _WIN32 ) && !defined( WXFORTRESS_TESTING )
+    if ( !m_mouseLocked )
+        return;
+    const wxWindow* top = wxGetTopLevelParent( this );
+    if ( !top )
+        return;
+    const HWND topHwnd = static_cast<HWND>( top->GetHWND() );
+    if ( !topHwnd || ::GetForegroundWindow() != topHwnd )
+    {
+        pauseForDeactivation();
+        return;
+    }
+    RECT currentClip {};
+    if ( !::GetClipCursor( &currentClip ) || !::EqualRect( &currentClip, &m_activeClipRect ) )
+    {
+        if ( !applyMouseLock() )
+        {
+            releaseMouseLock();
+            m_mouseLockArmed = true;
+        }
+    }
+#endif
+}
+
 // RUN -> PAUSE on focus loss / deactivation / minimize (never a toggle: repeated calls are no-ops).
 void RenderWindow::pauseForDeactivation()
 {
+    // Drop held arrow keys first: key-up events are never delivered to an inactive window, and Robot /
+    // NEWROUND / LAUNCHING / COUNTDOWN return early below without pausing.
+    if ( m_shapesManager )
+        m_shapesManager->clearPaddleKeys();
     releaseMouseLock();
     if ( !m_shapesManager ||
          !InputPolicy::shouldAutoPauseOnDeactivation(
@@ -696,6 +811,8 @@ void RenderWindow::onHostIconized( bool iconized )
 
 void RenderWindow::onHostMoved()
 {
+    // The window may now sit on a monitor with another refresh rate.
+    refreshNominalDisplayPeriod();
     // The clip rect is in screen pixels: recompute it after a move / DPI change.
     if ( m_mouseLocked )
         syncMouseLock();
@@ -746,6 +863,8 @@ void RenderWindow::onIdle( wxIdleEvent &event )
     {
         // Safety net if the host was minimized / hidden without EVT_ICONIZE reaching MainFrame.
         releaseMouseLock();
+        if ( m_shapesManager )
+            m_shapesManager->clearPaddleKeys();
         if ( m_mediaManager )
             m_mediaManager->cancelSkipHold();
         resetSimulationTiming();
@@ -776,6 +895,9 @@ void RenderWindow::onIdle( wxIdleEvent &event )
     if ( FramePacing::shouldStep( m_framePacer, elapsedSec ) )
     {
         m_timer->start();
+        // A frame stretched by idle sleeps is not evidence of a blocking present (-1 = ignore).
+        const double frameElapsedMs = m_sleptSinceLastStep ? -1.0 : elapsedSec * 1000.0;
+        m_sleptSinceLastStep = false;
         const double dtSec = FramePacing::computeStepDt( m_framePacer, elapsedSec );
 
         m_impactFeedback.step( dtSec );
@@ -908,7 +1030,9 @@ void RenderWindow::onIdle( wxIdleEvent &event )
             const bool syncOk = waitForVBlank();
             const double syncMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - syncStart ).count();
-            FramePacing::recordSyncDuration( m_framePacer, syncOk, syncMs );
+            // The whole frame duration lets a working DwmFlush() on 120/144 Hz (or after a heavy
+            // 60 Hz frame) hold external pacing even though the flush itself waited < 2 ms.
+            FramePacing::recordSyncDuration( m_framePacer, syncOk, syncMs, FramePacing::Config {}, frameElapsedMs );
             if ( !m_framePacer.paceExternally )
             {
                 m_useDwmPacing = false;
@@ -924,7 +1048,7 @@ void RenderWindow::onIdle( wxIdleEvent &event )
             render();
             const double presentMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - presentStart ).count();
-            FramePacing::recordSyncDuration( m_framePacer, true, presentMs );
+            FramePacing::recordSyncDuration( m_framePacer, true, presentMs, FramePacing::Config {}, frameElapsedMs );
         }
 
         const bool isStaticState = ( m_state == State::PAUSE || m_state == State::HELP );
@@ -936,6 +1060,7 @@ void RenderWindow::onIdle( wxIdleEvent &event )
     else
     {
         wxMilliSleep( FramePacing::computeSleepMs( m_framePacer, elapsedSec ) );
+        m_sleptSinceLastStep = true;
     }
 
     event.RequestMore();
@@ -1073,6 +1198,9 @@ void RenderWindow::onSize( wxSizeEvent &event )
     {
         if ( SetCurrent( *m_context ) )
         {
+#if ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+            cacheBoundGlxContext();
+#endif
             initializeGLEW();
             setupGraphics();
 
@@ -1092,6 +1220,12 @@ void RenderWindow::onSize( wxSizeEvent &event )
         throw std::runtime_error( "Unable to set context current." );
     }
 
+    // A resize may realize a new GL drawable: drop the cached binding so resize() rebinds and
+    // re-caches through ensureContextCurrent().
+#if ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+    m_boundGlxContext = nullptr;
+    m_boundGlxDrawable = 0;
+#endif
     resize( event.GetSize() );
     syncMouseLock();
 }
@@ -1106,6 +1240,8 @@ void RenderWindow::onMouseMove( wxMouseEvent &event )
     }
     if ( m_mouseLockArmed )
         syncMouseLock( GetClientRect().Contains( event.GetPosition() ) );
+    else if ( m_mouseLocked )
+        ensureMouseClipIntact();
     event.Skip();
 }
 
@@ -1113,6 +1249,14 @@ void RenderWindow::onMouseEnter( wxMouseEvent &event )
 {
     if ( m_mouseLockArmed )
         syncMouseLock( GetClientRect().Contains( event.GetPosition() ) );
+    event.Skip();
+}
+
+// The cursor should never leave the board while locked: re-clip at once if the OS dropped the clip.
+void RenderWindow::onMouseLeave( wxMouseEvent &event )
+{
+    if ( m_mouseLocked )
+        ensureMouseClipIntact();
     event.Skip();
 }
 
@@ -1134,7 +1278,7 @@ void RenderWindow::onLeftDown( wxMouseEvent &event )
         case InputPolicy::LeftClickAction::ReleaseMagLock:
             if ( m_shapesManager->releaseMagLockedBalls() && m_soundManager )
                 m_soundManager->playMagRelease();
-            Refresh( false );
+            // RUN only: the idle loop presents the next frame, no extra WM_PAINT.
             wxWakeUpIdle();
         break;
 
@@ -1150,6 +1294,15 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
     {
         event.Skip();
         return;
+    }
+
+    // Arrow keys are tracked from key events (no per-tick wxGetKeyState() X11 round trip).
+    if ( m_shapesManager )
+    {
+        if ( event.GetKeyCode() == WXK_LEFT )
+            m_shapesManager->setPaddleKeyLeft( true );
+        if ( event.GetKeyCode() == WXK_RIGHT )
+            m_shapesManager->setPaddleKeyRight( true );
     }
 
     if ( m_state != State::PLAY && ( event.GetKeyCode() == 'M' || event.GetKeyCode() == 'm' ) )
@@ -1174,7 +1327,9 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
         if ( enabled )
             m_hudStatus.clearTransient();
         syncMouseLock();
-        Refresh( false );
+        // Only the static stasis frame needs a repaint; RUN / NEWROUND / LAUNCHING / COUNTDOWN render in onIdle().
+        if ( m_state == State::PAUSE )
+            Refresh( false );
         wxWakeUpIdle();
         return;
     }
@@ -1214,7 +1369,6 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
                     {
                         if ( m_shapesManager->releaseMagLockedBalls() && m_soundManager )
                             m_soundManager->playMagRelease();
-                        Refresh( false );
                         wxWakeUpIdle();
                     }
                     else
@@ -1284,6 +1438,14 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
 
 void RenderWindow::onKeyReleased( wxKeyEvent &event )
 {
+    // Always clear, whatever the state or modifiers, so an arrow key can never stick.
+    if ( m_shapesManager )
+    {
+        if ( event.GetKeyCode() == WXK_LEFT )
+            m_shapesManager->setPaddleKeyLeft( false );
+        if ( event.GetKeyCode() == WXK_RIGHT )
+            m_shapesManager->setPaddleKeyRight( false );
+    }
     if ( event.GetKeyCode() == 'R' || event.GetKeyCode() == 'r' )
     {
         if ( m_mediaManager )

@@ -70,11 +70,13 @@ void MainFrame::init()
     const auto &size = GetSize();
 
     m_renderSurface = new RenderWindow( this, wxID_ANY, nullptr, wxSize( 800, size.y ), wxBORDER_NONE | wxWANTS_CHARS );
-    m_controlPanel = new ControlPanel::Panel( this, wxID_ANY, wxPoint( 800, 0 ), wxSize( size.x - 800, size.y ) );
+    // panel.png is 208 px wide: fixed width (proportion 0), the chamber takes the rest.
+    m_controlPanel = new ControlPanel::Panel( this, wxID_ANY, wxPoint( 800, 0 ), wxSize( 208, size.y ) );
+    m_controlPanel->SetMinSize( wxSize( 208, -1 ) );
 
     auto *hSizer = new wxBoxSizer( wxHORIZONTAL );
     hSizer->Add( m_renderSurface, 1, wxEXPAND | wxALL );
-    hSizer->Add( m_controlPanel, 1, wxEXPAND | wxALL );
+    hSizer->Add( m_controlPanel, 0, wxEXPAND | wxALL );
 
     hSizer->SetMinSize( size );
     hSizer->SetSizeHints( this );
@@ -184,6 +186,8 @@ void MainFrame::onScoreIncreased( wxCommandEvent& event )
 {
     const int rawDelta = event.GetInt();
     const uint32_t delta = rawDelta > 0 ? static_cast<uint32_t>( rawDelta ) : 1u;
+    if ( !m_controlPanel )
+        return;
     const bool newRecord = m_controlPanel->addScore( delta );
     if ( m_renderSurface )
         m_renderSurface->syncScoreTelemetry( m_controlPanel->currentScore(), m_controlPanel->hiScore(), newRecord );
@@ -200,7 +204,8 @@ void MainFrame::onChildWndInitialized( wxCommandEvent& )
 
 void MainFrame::onLaunchPressed( wxCommandEvent& )
 {
-    m_controlPanel->paintLaunched();
+    if ( m_controlPanel )
+        m_controlPanel->paintLaunched();
 }
 
 void MainFrame::onLaunchClicked( wxCommandEvent& )
@@ -214,17 +219,22 @@ void MainFrame::onLaunchClicked( wxCommandEvent& )
 
 void MainFrame::onRoundStarted( wxCommandEvent& )
 {
-    m_controlPanel->activate();
+    if ( m_controlPanel )
+        m_controlPanel->activate();
 }
 
 // Load next level
 void MainFrame::onRoundCompleted( wxCommandEvent& )
 {
+    if ( !m_renderSurface || !m_controlPanel )
+        return;
     m_renderSurface->loadLevel( m_controlPanel->increaseLevel() );
 }
 
 void MainFrame::resetToFirstLevel( bool resetStage )
 {
+    if ( !m_renderSurface || !m_controlPanel )
+        return;
     m_controlPanel->reset();
     if ( resetStage )
         m_renderSurface->resetStage();
@@ -235,6 +245,8 @@ void MainFrame::resetToFirstLevel( bool resetStage )
 
 void MainFrame::onBallLost( wxCommandEvent& )
 {
+    if ( !m_renderSurface || !m_controlPanel )
+        return;
     if ( m_controlPanel->decreaseLives() > 0 )
     {
         m_renderSurface->loadLevel( m_controlPanel->currentLevel() );

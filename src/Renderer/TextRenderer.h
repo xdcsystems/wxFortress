@@ -79,7 +79,6 @@ class TextRenderer : private NonCopyable
         std::shared_ptr<Timer> m_timer;
 
         wxWindow* m_parent { nullptr };
-        wxCommandEvent m_eventCharShow;
 
         TextRendererState m_state = TextRendererState::FINISHED;
         TextRendererFont m_fontType = TextRendererFont::NORMAL;

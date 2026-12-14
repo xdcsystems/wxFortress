@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -43,7 +44,9 @@ namespace
     int readMemPacket( void* opaque, uint8_t* buf, int bufSize )
     {
         auto* reader = static_cast<MemBufferReader*>( opaque );
-        if ( !reader || reader->pos >= reader->size )
+        if ( !reader || !buf || bufSize <= 0 )
+            return AVERROR( EINVAL );
+        if ( reader->pos >= reader->size )
             return AVERROR_EOF;
 
         const size_t remaining = reader->size - reader->pos;
@@ -205,11 +208,24 @@ int SoundManager::loadBuffer( AudioFile<float>& soundFile, const std::string& na
         return -1;
     };
 
+    const ALenum format = convertFileToOpenALFormat( soundFile );
+    if ( format <= 0 )
+    {
+        std::cerr << "unsupported sound format (bit depth): " << name << std::endl;
+        return -1;
+    }
+
     soundFile.writePCMToBuffer( dataBytesPCM );
+    if ( dataBytesPCM.empty() ||
+         dataBytesPCM.size() > static_cast<size_t>( ( std::numeric_limits<ALsizei>::max )() ) )
+    {
+        std::cerr << "invalid PCM size for sound resource: " << name << std::endl;
+        return -1;
+    }
 
     alec( alGenBuffers( 1, buffer ) );
     alec( alBufferData( *buffer,
-            convertFileToOpenALFormat( soundFile ),
+            format,
             dataBytesPCM.data(),
             static_cast<ALsizei>( dataBytesPCM.size() ),
             soundFile.getSampleRate() ) );
@@ -318,6 +334,16 @@ int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer, double
         return fail();
 
     std::vector<int16_t> pcm;
+    // Pre-size from the container duration (one allocation instead of repeated growth), capped so a
+    // malformed header can never request a huge allocation.
+    if ( fmtCtx->duration != AV_NOPTS_VALUE && fmtCtx->duration > 0 &&
+         codecCtx->sample_rate > 0 && codecCtx->channels > 0 )
+    {
+        constexpr int64_t kMaxReserveSamples = 16 * 1024 * 1024;
+        const int64_t frames = av_rescale( fmtCtx->duration, kTargetRate, AV_TIME_BASE );
+        if ( frames > 0 && frames <= kMaxReserveSamples / kTargetChannels )
+            pcm.reserve( static_cast<size_t>( ( frames + kTargetRate / 10 ) * kTargetChannels ) );
+    }
     auto drainFrames = [ & ]() {
         while ( avcodec_receive_frame( codecCtx.get(), frame.get() ) == 0 )
         {
@@ -376,13 +402,31 @@ int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer, double
     if ( pcm.empty() )
         return fail();
 
-    alec( alGenBuffers( 1, buffer ) );
-    alec( alBufferData(
-        *buffer,
-        AL_FORMAT_STEREO16,
-        pcm.data(),
-        static_cast<ALsizei>( pcm.size() * sizeof( int16_t ) ),
-        kTargetRate ) );
+    // Division, not multiplication: pcm.size() * sizeof( int16_t ) can wrap a 32-bit size_t.
+    if ( pcm.size() > static_cast<size_t>( ( std::numeric_limits<ALsizei>::max )() ) / sizeof( int16_t ) )
+        return fail();
+
+    // Called directly (no alec): in Debug builds alec consumes alGetError(), hiding the result below.
+    (void)alGetError();
+    *buffer = 0;
+    alGenBuffers( 1, buffer );
+    if ( *buffer != 0 )
+    {
+        alBufferData(
+            *buffer,
+            AL_FORMAT_STEREO16,
+            pcm.data(),
+            static_cast<ALsizei>( pcm.size() * sizeof( int16_t ) ),
+            kTargetRate );
+    }
+    const ALenum alErr = alGetError(); // always read: also clears the error state
+    if ( *buffer == 0 || alErr != AL_NO_ERROR )
+    {
+        if ( *buffer != 0 )
+            alDeleteBuffers( 1, buffer );
+        *buffer = 0;
+        return fail();
+    }
     if ( outDurationSec )
         *outDurationSec = static_cast<double>( pcm.size() ) / static_cast<double>( kTargetRate * kTargetChannels );
     return 0;
@@ -390,8 +434,7 @@ int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer, double
 
 int SoundManager::init()
 {
-    static std::once_flag s_once;
-    std::call_once( s_once, [ this ]() {
+    std::call_once( m_initOnce, [ this ]() {
         AudioFile<float> soundFile;
         loadBuffer( soundFile, "Rocket.wav", &m_monoSoundBuffer );
 
@@ -427,13 +470,26 @@ int SoundManager::init()
         alec( alSourcei( m_musicSource, AL_SOURCE_RELATIVE, AL_TRUE ) );
         alec( alSource3f( m_musicSource, AL_POSITION, 0.f, 0.f, 0.f ) );
 
-        // Dedicated Curator voice source (clips are decoded lazily on first use)
+        // Dedicated Curator voice source
         alec( alGenSources( 1, &m_voiceSource ) );
         alec( alSourcef( m_voiceSource, AL_PITCH, 1.f ) );
         alec( alSourcef( m_voiceSource, AL_GAIN, kCuratorVoiceGain ) );
         alec( alSourcei( m_voiceSource, AL_LOOPING, AL_FALSE ) );
         alec( alSourcei( m_voiceSource, AL_SOURCE_RELATIVE, AL_TRUE ) );
         alec( alSource3f( m_voiceSource, AL_POSITION, 0.f, 0.f, 0.f ) );
+
+        // Preload every Curator voice clip now (~300 KB of OGG): decoding (FFmpeg + swresample) on
+        // first playback stalled the main thread for 10-60 ms during play.
+        for ( size_t i = 0; i < CuratorVoice::kCount; ++i )
+        {
+            const auto id = static_cast<CuratorVoiceId>( i );
+            if ( loadOggBuffer( CuratorVoice::specFor( id ).filename, &m_voiceBuffers[ i ], &m_voiceDurationsSec[ i ] ) != 0 )
+            {
+                m_voiceBuffers[ i ] = 0;
+                m_voiceDurationsSec[ i ] = 0.0;
+                m_voiceLoadFailed[ i ] = true;
+            }
+        }
     } );
     return 0;
 }
@@ -620,7 +676,10 @@ void SoundManager::setResonanceDuckScale( float scale )
 
 void SoundManager::duckMusicTemporarily( double durationSec )
 {
-    if ( durationSec > m_musicGain.tempDuckRemaining )
+    if ( !std::isfinite( durationSec ) || durationSec <= 0.0 )
+        return;
+    // !( a >= b ) also replaces a pre-existing NaN timer.
+    if ( !( m_musicGain.tempDuckRemaining >= durationSec ) )
         m_musicGain.tempDuckRemaining = durationSec;
 
     // Drop immediately so fanfares/sirens are crisp from the first millisecond
@@ -664,12 +723,9 @@ void SoundManager::updateMusic( double dtSec )
 
     if ( !m_musicPlaying || m_musicSource == 0 )
     {
-        // No music to step: still let a voice duck run out, so a later track does not start ducked.
-        double& voiceDuck = m_musicGain.voiceDuckRemaining;
-        if ( !std::isfinite( voiceDuck ) )
-            voiceDuck = 0.0;
-        if ( MathUtil::isPositiveFinite( dtSec ) && voiceDuck > 0.0 )
-            voiceDuck = ( std::max )( 0.0, voiceDuck - ( std::min )( dtSec, MusicGain::MusicGainConfig {}.maxDtSec ) );
+        // No music to step: still let the temporary and voice ducks run out, so a later track does
+        // not start ducked.
+        MusicGain::stepDuckTimers( m_musicGain, dtSec );
         return;
     }
 
@@ -789,7 +845,11 @@ bool SoundManager::isBlockingSfxPlaying() const
 
 void SoundManager::playCuratorVoice( CuratorVoiceId id )
 {
-    if ( m_voiceSource == 0 || !CuratorVoice::isValid( id ) || m_voiceLoadFailed[ CuratorVoice::indexOf( id ) ] )
+    if ( m_voiceSource == 0 || !CuratorVoice::isValid( id ) )
+        return;
+    // Checked before the gate: a missing / corrupt clip never consumes cooldown or round budget.
+    const size_t idx = CuratorVoice::indexOf( id );
+    if ( m_voiceBuffers[ idx ] == 0 || m_voiceLoadFailed[ idx ] )
         return;
 
     const CuratorVoice::Decision decision = m_voiceGate.request( id, isCuratorVoicePlaying(), isBlockingSfxPlaying() );
@@ -802,17 +862,9 @@ void SoundManager::startCuratorVoiceNow( CuratorVoiceId id )
     if ( m_voiceSource == 0 || !CuratorVoice::isValid( id ) )
         return;
     const size_t idx = CuratorVoice::indexOf( id );
-    if ( m_voiceLoadFailed[ idx ] )
+    // Clips are preloaded in init(); a missing / broken clip is skipped silently.
+    if ( m_voiceLoadFailed[ idx ] || m_voiceBuffers[ idx ] == 0 )
         return;
-
-    // Lazy decode on first use; a missing / broken clip is skipped silently from then on.
-    if ( m_voiceBuffers[ idx ] == 0 &&
-         loadOggBuffer( CuratorVoice::specFor( id ).filename, &m_voiceBuffers[ idx ], &m_voiceDurationsSec[ idx ] ) != 0 )
-    {
-        m_voiceBuffers[ idx ] = 0;
-        m_voiceLoadFailed[ idx ] = true;
-        return;
-    }
 
     alec( alSourceStop( m_voiceSource ) );
     alec( alSourcei( m_voiceSource, AL_BUFFER, static_cast<ALint>( m_voiceBuffers[ idx ] ) ) );

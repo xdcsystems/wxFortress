@@ -70,6 +70,7 @@ namespace Shapes
             unsigned short m_amount { 0 };
             std::array<GlBuffer, kVboRingSize> m_VBOs;
             size_t m_vboIdx { 0 };
+            size_t m_lastUsedParticle { 0 };
 
             struct ParticleVertex
             {

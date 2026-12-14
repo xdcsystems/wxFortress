@@ -27,6 +27,9 @@ Texture2D::Texture2D()
 
 void Texture2D::generate( const wxImage &image )
 {
+    if ( !image.IsOk() || image.GetWidth() <= 0 || image.GetHeight() <= 0 || !image.GetData() )
+        return;
+
     Width = image.GetWidth();
     Height = image.GetHeight();
 

@@ -2,7 +2,8 @@
 
 #include <memory>
 #include <string>
-#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
@@ -47,7 +48,9 @@ class Shader : private NonCopyable
         // checks if compilation or linking failed and if so, print the error logs
         bool checkCompileErrors( unsigned int object, const std::string& type );
 
-        std::unordered_map<std::string, int> m_uniformCache;
+        // Small linear cache (a handful of uniforms per program), looked up through std::string_view so
+        // the per-frame set*() calls never build a temporary std::string.
+        std::vector<std::pair<std::string, int>> m_uniformCache;
 };
 
 using shaderPtr = std::shared_ptr<Shader>;

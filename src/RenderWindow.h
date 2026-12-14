@@ -5,6 +5,10 @@
 #include <memory> 
 #include <wx/glcanvas.h>
 
+#if defined( _WIN32 ) && !defined( WXFORTRESS_TESTING )
+    #include <wx/msw/wrapwin.h> // RECT
+#endif
+
 #include "Common/FramePacer.hpp"
 #include "Common/InputPolicy.hpp"
 #include "Shapes/BioCuratorBridge.hpp"
@@ -81,6 +85,7 @@ class RenderWindow final : public wxGLCanvas
         void onKillFocus( wxFocusEvent& );
         void onMouseMove( wxMouseEvent& );
         void onMouseEnter( wxMouseEvent& );
+        void onMouseLeave( wxMouseEvent& );
         void onLeftDown( wxMouseEvent& );
         void onWndInitialized( wxCommandEvent& );
         void onScoreIncreased( wxCommandEvent& );
@@ -104,6 +109,7 @@ class RenderWindow final : public wxGLCanvas
         void syncMouseLock( bool cursorInsideClient );
         bool applyMouseLock();
         void releaseMouseLock();
+        void ensureMouseClipIntact();
         void pauseForDeactivation();
         bool render();
         void renderHud();
@@ -111,6 +117,7 @@ class RenderWindow final : public wxGLCanvas
         void setupGraphics();
         void ensureContextCurrent();
         void configureSwapAndPacing();
+        void refreshNominalDisplayPeriod();
         bool waitForVBlank();
         void resetSimulationTiming();
         void startBioCurator();
@@ -149,6 +156,9 @@ class RenderWindow final : public wxGLCanvas
         bool m_isInitialized { false };
         bool m_isRunning { false };
         bool m_useDwmPacing { false };
+        // An idle sleep happened since the last simulation step: that frame's duration is not
+        // evidence of a blocking present and must not hold external pacing.
+        bool m_sleptSinceLastStep { false };
         std::chrono::steady_clock::time_point m_lastLaunchTime {};
         unsigned char m_countDown { 0 };
         unsigned short m_currentLevel { 1 };
@@ -166,6 +176,15 @@ class RenderWindow final : public wxGLCanvas
         bool m_mouseLockArmed { false };
         bool m_hostActive { true };
         bool m_hostIconized { false };
+#if defined( _WIN32 ) && !defined( WXFORTRESS_TESTING )
+        RECT m_activeClipRect {}; // screen rect last passed to ::ClipCursor (zeroed on release)
+#endif
+#if ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+        // GLXContext / GLXDrawable bound by the last SetCurrent() (wxGLContext hides them on X11).
+        const void* m_boundGlxContext { nullptr };
+        unsigned long m_boundGlxDrawable { 0 };
+        void cacheBoundGlxContext();
+#endif
 
         State m_state { State::PLAY };
         State m_prevState { State::NEWROUND };
