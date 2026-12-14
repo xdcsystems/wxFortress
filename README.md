@@ -51,6 +51,16 @@ losing focus during active play also pauses the game, so no life is lost. If pla
 the cursor is outside the chamber (e.g. after clicking `LAUNCH`), the lock engages once the cursor
 moves back into the chamber. On Linux the cursor is hidden only (no pointer grab).
 
+**Bio-AI Level Architect.** From Stage 2 on, each fortress is generated procedurally from a
+compact level genome read out of the living BioCore Curator brain (`curator_brain.bion`), so the
+fortresses co-evolve with the player across sessions. Every generated map is repaired until it is
+guaranteed playable (24..85 bricks, a per-level EHP budget, RED / YELLOW / PURPLE quotas and an
+open path to the ceiling); losing a life replays the same fortress. Stage 1 keeps the classic
+handcrafted levels. Command-line switches: `--bio-levels` (generated fortresses on every stage),
+`--classic-levels` (handcrafted levels only); the last one given wins. Without BioCore
+(`--no-biocore`, `-DWXFORTRESS_ENABLE_BIOCORE=OFF`) or while the Curator watchdog is in Cooldown /
+Disabled, the classic levels are always used.
+
 ---
 
 ## Prerequisites & Build

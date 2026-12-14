@@ -13,7 +13,8 @@ if( TARGET GTest::gtest_main )
         test_stage_director.cpp
         test_curator_voice.cpp
         test_robot_tactics.cpp
-        test_input_policy.cpp )
+        test_input_policy.cpp
+        test_level_architect.cpp )
     target_compile_features( ut_BallPhysics PRIVATE cxx_std_17 )
     target_include_directories(
         ut_BallPhysics

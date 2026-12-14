@@ -7,6 +7,7 @@
 #include <vector>
 #include <glm/mat4x4.hpp>
 
+#include "App.h"
 #include "AiProtocols.hpp"
 #include "BioCuratorBridge.hpp"
 #include "StageDirector.hpp"
@@ -80,8 +81,16 @@ namespace Shapes
             void renderFrame();
 
             void resize( const wxSize& size, const glm::mat4& projection );
+            // Classic levels.txt map or a Bio-AI Level Architect fortress (see levelMode()). A retry of
+            // the same (level, stage) after a lost life replays the cached fortress.
             void loadLevel( unsigned short level, unsigned short stage = 0 );
             void resetBallSpeed();
+
+            // Bio-AI Level Architect switches (read from App at construction; setters for tests).
+            void setLevelMode( App::LevelMode mode ) noexcept { m_levelMode = mode; }
+            App::LevelMode levelMode() const noexcept { return m_levelMode; }
+            void setBioCoreEnabled( bool enabled ) noexcept { m_bioCoreEnabled = enabled; }
+            bool isBioCoreEnabled() const noexcept { return m_bioCoreEnabled; }
 
         protected:
             struct BallInstance
@@ -136,6 +145,12 @@ namespace Shapes
             bool m_vectorCutAnnounced { false };
 
             BioCurator::CuratorAdvice m_curatorAdvice {};
+            App::LevelMode m_levelMode { App::LevelMode::AdaptiveStage2Plus };
+            bool m_bioCoreEnabled { false };
+            bool m_hasCachedBioGrid { false };
+            unsigned short m_cachedBioLevel { 0 };
+            unsigned short m_cachedBioStage { 0 };
+            std::vector<std::vector<int>> m_cachedBioGrid;
             float m_curatorBrickRate { 0.0f };       // EMA of bricks destroyed per second
             float m_curatorSkillShotImpulse { 0.0f }; // 1 on a Skill Shot, decays over ~2 s
             float m_curatorBreachImpulse { 0.0f };    // 1 on a breach, decays over ~3 s of play

@@ -59,6 +59,14 @@ bool App::OnInit()
         {
             m_noBioCore = true;
         }
+        else if ( arg == "--bio-levels" )
+        {
+            m_levelMode = LevelMode::BioAlways;
+        }
+        else if ( arg == "--classic-levels" )
+        {
+            m_levelMode = LevelMode::ClassicAlways;
+        }
         else if ( arg == "--biocore-brain" )
         {
             if ( i + 1 < argc )
