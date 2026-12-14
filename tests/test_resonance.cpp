@@ -136,3 +136,61 @@ TEST( ResonanceTest, HudStatusZone2PriorityAndFallback )
     EXPECT_TRUE( line.visible );
     EXPECT_EQ( line.text, "AUTO MODE" );
 }
+
+TEST( ResonanceTest, HudStatusZone2StasisOverridesEverything )
+{
+    Resonance::HudStatus hud {};
+
+    // Stasis is unconditional: idle, robot, protocol, RECORD -N and transients all yield to it.
+    auto line = hud.resolveZone2( false, 0u, 0u, "", true );
+    EXPECT_TRUE( line.visible );
+    EXPECT_EQ( line.text, "STASIS: HANDLE RELEASED" );
+
+    line = hud.resolveZone2( true, 420u, 500u, "PIERCE 4S", true, true );
+    EXPECT_TRUE( line.visible );
+    EXPECT_EQ( line.text, "STASIS: HANDLE RELEASED" );
+
+    hud.showTransient( "INCIDENT 1844/27: BREACH", 2.0 );
+    line = hud.resolveZone2( true, 420u, 500u, "", true );
+    EXPECT_TRUE( line.visible );
+    EXPECT_EQ( line.text, "STASIS: HANDLE RELEASED" );
+
+    // Leaving stasis restores the normal priority order.
+    line = hud.resolveZone2( true, 420u, 500u, "", false );
+    EXPECT_EQ( line.text, "INCIDENT 1844/27: BREACH" );
+    hud.clearTransient();
+    line = hud.resolveZone2( true, 420u, 500u, "", false );
+    EXPECT_EQ( line.text, "AUTO MODE" );
+}
+
+TEST( ResonanceTest, HudStatusZone2LaunchHintIsLowestPriority )
+{
+    Resonance::HudStatus hud {};
+
+    // Default arguments keep Zone 2 hidden in idle.
+    EXPECT_FALSE( hud.resolveZone2( false, 0u, 0u ).visible );
+    EXPECT_FALSE( hud.resolveZone2( false, 0u, 0u, "" ).visible );
+    EXPECT_FALSE( hud.resolveZone2( false, 0u, 0u, "", false, false ).visible );
+
+    // Launch hint only when nothing else is active.
+    auto line = hud.resolveZone2( false, 0u, 0u, "", false, true );
+    EXPECT_TRUE( line.visible );
+    EXPECT_EQ( line.text, "LAUNCH: <SPACE> / LMB" );
+
+    line = hud.resolveZone2( false, 400u, 500u, "", false, true );
+    EXPECT_EQ( line.text, "RECORD -100" );
+
+    line = hud.resolveZone2( false, 0u, 0u, "PIERCE 4S", false, true );
+    EXPECT_EQ( line.text, "PIERCE 4S" );
+
+    line = hud.resolveZone2( true, 0u, 0u, "", false, true );
+    EXPECT_EQ( line.text, "AUTO MODE" );
+
+    hud.showTransient( "NEW RECORD", 2.0 );
+    line = hud.resolveZone2( false, 0u, 0u, "", false, true );
+    EXPECT_EQ( line.text, "NEW RECORD" );
+    hud.clearTransient();
+
+    line = hud.resolveZone2( false, 0u, 0u, "", false, true );
+    EXPECT_EQ( line.text, "LAUNCH: <SPACE> / LMB" );
+}

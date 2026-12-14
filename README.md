@@ -34,12 +34,22 @@ A lightweight, cross-platform Arkanoid-style desktop game built with **C++17**, 
 
 | Input | Action |
 | --- | --- |
-| `Mouse` / `Left` / `Right` | Move paddle |
-| `LAUNCH` button / `Space` | Launch ball / Pause & Resume |
+| `Mouse` / `Left` / `Right` | Move paddle (manipulator control handle) |
+| `LAUNCH` button / `Space` | Launch ball / Pause (stasis) & Resume / Release Mag-Lock |
+| Left mouse button (inside the chamber) | Launch ball / Resume from pause / Release Mag-Lock (never pauses during play) |
+| `A` (or `--robot`) | Toggle the AI training manipulator (robot autopilot) |
 | `R` | Skip intro video |
 | `M` | Mute / unmute background music |
 | `F1` | Show help overlay |
 | `Esc` | Close help overlay / Exit game |
+
+**Chamber handle lock.** During active play the mouse cursor (the manipulator handle) is hidden and,
+on Windows, confined to the 800x729 chamber, so fast movement never slips onto the control panel.
+The handle is released automatically on pause (`Space` / `LAUNCH`), help (`F1`), between rounds,
+on the stage report, in robot mode, and when the window loses focus or is minimized (`Alt+Tab`);
+losing focus during active play also pauses the game, so no life is lost. If play starts while
+the cursor is outside the chamber (e.g. after clicking `LAUNCH`), the lock engages once the cursor
+moves back into the chamber. On Linux the cursor is hidden only (no pointer grab).
 
 ---
 

@@ -19,6 +19,11 @@
 BEGIN_EVENT_TABLE( MainFrame, wxFrame )
     EVT_CLOSE( MainFrame::onClose )
     EVT_ACTIVATE( MainFrame::onActivate )
+    EVT_ICONIZE( MainFrame::onIconize )
+    EVT_MOVE( MainFrame::onMove )
+#if wxCHECK_VERSION( 3, 1, 3 )
+    EVT_DPI_CHANGED( MainFrame::onDpiChanged )
+#endif
     EVT_COMMAND( wxID_ANY, wxEVT_CURRENT_SCORE_INCREASED, MainFrame::onScoreIncreased )
     EVT_COMMAND( wxID_ANY, wxEVT_ROUND_COMPLETED, MainFrame::onRoundCompleted )
     EVT_COMMAND( wxID_ANY, wxEVT_VIDEO_PLAY, MainFrame::onVideoStarted )
@@ -121,12 +126,59 @@ void MainFrame::onClose( wxCloseEvent &event )
     event.Skip();
 }
 
+bool MainFrame::canForwardToRenderSurface() const
+{
+    return m_renderSurface && !IsBeingDeleted() && !m_renderSurface->IsBeingDeleted();
+}
+
+// EVT_ACTIVATE / EVT_ICONIZE / EVT_MOVE reach the top-level frame only: forward them to the
+// render surface, which owns the chamber handle lock and the auto-pause on deactivation.
 void MainFrame::onActivate( wxActivateEvent &event )
 {
-    if ( event.GetActive() && m_renderSurface && m_renderSurface->IsShownOnScreen() )
-        m_renderSurface->SetFocus();
+    if ( canForwardToRenderSurface() )
+    {
+        if ( event.GetActive() )
+        {
+            if ( m_renderSurface->IsShownOnScreen() )
+                m_renderSurface->SetFocus();
+            m_renderSurface->onHostActivated();
+        }
+        else
+        {
+            m_renderSurface->onHostDeactivated();
+        }
+    }
     event.Skip();
 }
+
+void MainFrame::onAppDeactivated()
+{
+    if ( canForwardToRenderSurface() )
+        m_renderSurface->onHostDeactivated();
+}
+
+void MainFrame::onIconize( wxIconizeEvent &event )
+{
+    if ( canForwardToRenderSurface() )
+        m_renderSurface->onHostIconized( event.IsIconized() );
+    event.Skip();
+}
+
+void MainFrame::onMove( wxMoveEvent &event )
+{
+    if ( canForwardToRenderSurface() )
+        m_renderSurface->onHostMoved();
+    event.Skip();
+}
+
+#if wxCHECK_VERSION( 3, 1, 3 )
+void MainFrame::onDpiChanged( wxDPIChangedEvent &event )
+{
+    if ( canForwardToRenderSurface() )
+        m_renderSurface->onHostMoved();
+    event.Skip();
+}
+#endif
 
 void MainFrame::onScoreIncreased( wxCommandEvent& event )
 {

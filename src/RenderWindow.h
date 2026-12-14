@@ -6,6 +6,7 @@
 #include <wx/glcanvas.h>
 
 #include "Common/FramePacer.hpp"
+#include "Common/InputPolicy.hpp"
 #include "Shapes/BioCuratorBridge.hpp"
 #include "Shapes/Resonance.hpp"
 #include "Shapes/StageDirector.hpp"
@@ -65,6 +66,12 @@ class RenderWindow final : public wxGLCanvas
         void stop();
         void triggerLaunch();
 
+        // Host (MainFrame / App) notifications: activation, minimize and move / DPI change.
+        void onHostActivated();
+        void onHostDeactivated();
+        void onHostIconized( bool iconized );
+        void onHostMoved();
+
     private:
          // Event Handlers
         void onPaint( wxPaintEvent& );
@@ -73,6 +80,8 @@ class RenderWindow final : public wxGLCanvas
         void onKeyReleased( wxKeyEvent& );
         void onKillFocus( wxFocusEvent& );
         void onMouseMove( wxMouseEvent& );
+        void onMouseEnter( wxMouseEvent& );
+        void onLeftDown( wxMouseEvent& );
         void onWndInitialized( wxCommandEvent& );
         void onScoreIncreased( wxCommandEvent& );
         void onPaddleContact( wxCommandEvent& );
@@ -88,6 +97,14 @@ class RenderWindow final : public wxGLCanvas
         // Helper functions
         void resize( const wxSize& size );
         void switchRun();
+        void setState( State next );
+        static InputPolicy::GamePhase toInputPhase( State state ) noexcept;
+        bool isCursorInsideClient() const;
+        void syncMouseLock();
+        void syncMouseLock( bool cursorInsideClient );
+        bool applyMouseLock();
+        void releaseMouseLock();
+        void pauseForDeactivation();
         bool render();
         void renderHud();
         void initializeGLEW();
@@ -143,6 +160,12 @@ class RenderWindow final : public wxGLCanvas
         double m_curatorAccumSec { 0.0 };
         bool m_curatorRoundRewardPending { false };
         bool m_curatorResetSnapshotPending { false }; // publish once the reset level is loaded
+
+        // Chamber handle (mouse) lock: active only in RUN while the host is focused and visible.
+        bool m_mouseLocked { false };
+        bool m_mouseLockArmed { false };
+        bool m_hostActive { true };
+        bool m_hostIconized { false };
 
         State m_state { State::PLAY };
         State m_prevState { State::NEWROUND };

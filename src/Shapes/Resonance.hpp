@@ -15,6 +15,10 @@ namespace Resonance
     inline constexpr unsigned int kMaxMultiplier = 8u;
     inline constexpr uint32_t kRecordProximityThreshold = 100u;
 
+    // Zone 2 diegetic status lines (Font.png, 7-bit ASCII).
+    inline constexpr const char* kStasisStatusText = "STASIS: HANDLE RELEASED";
+    inline constexpr const char* kLaunchHintText = "LAUNCH: <SPACE> / LMB";
+
     inline constexpr std::array<float, kMaxMultiplier> kPentatonicPitch {{
         1.000f, // x1 (base)
         1.060f, // x2
@@ -247,12 +251,19 @@ namespace Resonance
             return std::isfinite( transientRemainingSec ) && transientRemainingSec > 0.0 && !transientText.empty();
         }
 
+        // Priority: stasis (isPaused) > transient > AUTO MODE > active protocol > RECORD -N > launch hint.
+        // isPaused / showLaunchHint default to false, so 3- and 4-argument calls keep their behaviour.
         DisplayLine resolveZone2(
             bool isRobotMode,
             uint32_t currentScore,
             uint32_t hiScore,
-            const std::string& activeProtocolText = {} ) const
+            const std::string& activeProtocolText = {},
+            bool isPaused = false,
+            bool showLaunchHint = false ) const
         {
+            if ( isPaused )
+                return { kStasisStatusText, true };
+
             if ( hasTransient() )
                 return { transientText, true };
 
@@ -268,6 +279,9 @@ namespace Resonance
                 if ( gap <= kRecordProximityThreshold )
                     return { "RECORD -" + std::to_string( gap ), true };
             }
+
+            if ( showLaunchHint )
+                return { kLaunchHintText, true };
 
             return {};
         }
