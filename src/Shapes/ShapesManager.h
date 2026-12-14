@@ -77,6 +77,10 @@ namespace Shapes
 
             void update( double deltaTimeSec, int remainingSteps = 1 );
             void setPaddleMouseX( float mouseX );
+            // Authoritative paddle box (never the visual recoil offset) and logical arena size, both in
+            // bottom-up arena space: read by the chamber handle lock to pin the cursor rail.
+            Physics::Aabb paddleBounds() const noexcept;
+            Physics::Vec2 arenaSize() const noexcept { return { m_arenaCfg.width, m_arenaCfg.height }; }
             // Arrow key state fed from key events (avoids a per-tick wxGetKeyState() X11 round trip).
             void setPaddleKeyLeft( bool held ) noexcept { m_keyLeftHeld = held; }
             void setPaddleKeyRight( bool held ) noexcept { m_keyRightHeld = held; }

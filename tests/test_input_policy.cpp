@@ -1,4 +1,5 @@
 #include <array>
+#include <limits>
 #include <gtest/gtest.h>
 
 #include "InputPolicy.hpp"
@@ -182,4 +183,175 @@ TEST( InputPolicyTest, LeftClickActionPerPhase )
     // An accidental click during active play must never pause the game.
     EXPECT_EQ( InputPolicy::resolveLeftClickAction( GamePhase::Run, true, false ), LeftClickAction::Ignore );
     EXPECT_EQ( InputPolicy::resolveLeftClickAction( GamePhase::Run, true, true ), LeftClickAction::ReleaseMagLock );
+}
+
+namespace
+{
+    using InputPolicy::PaddleRailInput;
+    using InputPolicy::PaddleRailResult;
+    using InputPolicy::PixelRect;
+
+    // 800x600 arena with the paddle centered at its rest position {362, 15, 76, 12}.
+    PaddleRailInput standardRailInput()
+    {
+        PaddleRailInput in {};
+        in.screenClient = { 0, 0, 800, 600 };
+        in.visibleClient = { 0, 0, 800, 600 };
+        in.arenaWidth = 800.0f;
+        in.arenaHeight = 600.0f;
+        in.paddleX = 362.0f;
+        in.paddleY = 15.0f;
+        in.paddleWidth = 76.0f;
+        in.paddleHeight = 12.0f;
+        return in;
+    }
+
+    void expectRect( const PixelRect& r, int left, int top, int right, int bottom )
+    {
+        EXPECT_EQ( r.left, left );
+        EXPECT_EQ( r.top, top );
+        EXPECT_EQ( r.right, right );
+        EXPECT_EQ( r.bottom, bottom );
+    }
+
+    void expectInside( const PixelRect& inner, const PixelRect& outer )
+    {
+        EXPECT_GE( inner.left, outer.left );
+        EXPECT_GE( inner.top, outer.top );
+        EXPECT_LE( inner.right, outer.right );
+        EXPECT_LE( inner.bottom, outer.bottom );
+    }
+} // namespace
+
+TEST( InputPolicyRailTest, Standard800x600At100Percent )
+{
+    const PaddleRailResult r = InputPolicy::computePaddleCenterRail( standardRailInput() );
+    ASSERT_TRUE( r.valid );
+    // 1 px tall rail at 600 - 21 = 579; X half-open [38, 763) reaches the right wall center 762.
+    expectRect( r.clipRect, 38, 579, 763, 580 );
+    EXPECT_EQ( r.snapX, 400 );
+    EXPECT_EQ( r.snapY, 579 );
+}
+
+TEST( InputPolicyRailTest, PaddleAtWallsSnapsInsideRail )
+{
+    PaddleRailInput in = standardRailInput();
+    in.paddleX = 0.0f;
+    PaddleRailResult r = InputPolicy::computePaddleCenterRail( in );
+    ASSERT_TRUE( r.valid );
+    EXPECT_EQ( r.snapX, 38 );
+
+    in.paddleX = 800.0f - 76.0f;
+    r = InputPolicy::computePaddleCenterRail( in );
+    ASSERT_TRUE( r.valid );
+    EXPECT_EQ( r.snapX, 762 );
+    EXPECT_EQ( r.snapX, r.clipRect.right - 1 );
+}
+
+TEST( InputPolicyRailTest, Dpi150PercentScalesToPhysicalPixels )
+{
+    PaddleRailInput in = standardRailInput();
+    in.screenClient = { 100, 50, 1300, 950 };
+    in.visibleClient = in.screenClient;
+    const PaddleRailResult r = InputPolicy::computePaddleCenterRail( in );
+    ASSERT_TRUE( r.valid );
+    // Y: 50 + lround( 579 * 1.5 ) = 919. X: [100 + ceil( 38 * 1.5 ), 100 + floor( 762 * 1.5 ) + 1).
+    expectRect( r.clipRect, 157, 919, 1244, 920 );
+    EXPECT_EQ( r.snapX, 100 + 600 );
+    EXPECT_EQ( r.snapY, 919 );
+}
+
+TEST( InputPolicyRailTest, MultiMonitorNegativeCoordinates )
+{
+    PaddleRailInput in = standardRailInput();
+    in.screenClient = { -1000, -200, -200, 400 };
+    in.visibleClient = in.screenClient;
+    PaddleRailResult r = InputPolicy::computePaddleCenterRail( in );
+    ASSERT_TRUE( r.valid );
+    expectRect( r.clipRect, -962, 379, -237, 380 );
+    EXPECT_EQ( r.snapX, -600 );
+    EXPECT_EQ( r.snapY, 379 );
+
+    // The window's left part hangs off the monitor: the rail is cut to the visible part and the
+    // snap point stays inside it.
+    in.visibleClient = { -900, -200, -200, 400 };
+    in.paddleX = 0.0f;
+    r = InputPolicy::computePaddleCenterRail( in );
+    ASSERT_TRUE( r.valid );
+    expectRect( r.clipRect, -900, 379, -237, 380 );
+    expectInside( r.clipRect, in.visibleClient );
+    EXPECT_EQ( r.snapX, -900 );
+}
+
+TEST( InputPolicyRailTest, PaddleWiderThanWindowCollapsesToCenter )
+{
+    PaddleRailInput in = standardRailInput();
+    in.paddleWidth = 900.0f;
+    in.paddleX = -50.0f;
+    const PaddleRailResult r = InputPolicy::computePaddleCenterRail( in );
+    ASSERT_TRUE( r.valid );
+    expectRect( r.clipRect, 400, 579, 401, 580 );
+    EXPECT_EQ( r.snapX, 400 );
+}
+
+TEST( InputPolicyRailTest, TinyVisibleClientIsRejected )
+{
+    PaddleRailInput in = standardRailInput();
+    in.visibleClient = { 0, 0, 12, 12 };
+    EXPECT_FALSE( InputPolicy::computePaddleCenterRail( in ).valid );
+
+    in.visibleClient = { 0, 0, 800, InputPolicy::kMinLockExtentPx - 1 };
+    EXPECT_FALSE( InputPolicy::computePaddleCenterRail( in ).valid );
+
+    // Exactly the minimum extent, around the paddle center: still lockable.
+    in.visibleClient = { 392, 571, 392 + InputPolicy::kMinLockExtentPx, 571 + InputPolicy::kMinLockExtentPx };
+    const PaddleRailResult r = InputPolicy::computePaddleCenterRail( in );
+    ASSERT_TRUE( r.valid );
+    expectRect( r.clipRect, 392, 579, 408, 580 );
+    EXPECT_EQ( r.snapX, 400 );
+}
+
+TEST( InputPolicyRailTest, InvalidGeometryIsRejected )
+{
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    for ( const float bad : { 0.0f, -1.0f, nan, inf } )
+    {
+        PaddleRailInput in = standardRailInput();
+        in.arenaWidth = bad;
+        EXPECT_FALSE( InputPolicy::computePaddleCenterRail( in ).valid ) << "arenaWidth " << bad;
+
+        in = standardRailInput();
+        in.arenaHeight = bad;
+        EXPECT_FALSE( InputPolicy::computePaddleCenterRail( in ).valid ) << "arenaHeight " << bad;
+
+        in = standardRailInput();
+        in.paddleWidth = bad;
+        EXPECT_FALSE( InputPolicy::computePaddleCenterRail( in ).valid ) << "paddleWidth " << bad;
+
+        in = standardRailInput();
+        in.paddleHeight = bad;
+        EXPECT_FALSE( InputPolicy::computePaddleCenterRail( in ).valid ) << "paddleHeight " << bad;
+    }
+
+    PaddleRailInput in = standardRailInput();
+    in.paddleX = nan;
+    EXPECT_FALSE( InputPolicy::computePaddleCenterRail( in ).valid );
+
+    in = standardRailInput();
+    in.screenClient = { 10, 10, 10, 600 };
+    EXPECT_FALSE( InputPolicy::computePaddleCenterRail( in ).valid );
+}
+
+TEST( InputPolicyRailTest, OffScreenBottomClampsInsideVisibleClient )
+{
+    PaddleRailInput in = standardRailInput();
+    // The lower 100 px of the window (including the paddle row at 579) hang below the monitor.
+    in.visibleClient = { 0, 0, 800, 500 };
+    const PaddleRailResult r = InputPolicy::computePaddleCenterRail( in );
+    ASSERT_TRUE( r.valid );
+    expectRect( r.clipRect, 38, 499, 763, 500 );
+    expectInside( r.clipRect, in.visibleClient );
+    EXPECT_EQ( r.snapY, 499 );
 }

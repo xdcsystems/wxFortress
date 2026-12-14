@@ -638,8 +638,9 @@ void RenderWindow::syncMouseLock( bool cursorInsideClient )
     m_mouseLockArmed = decision.shouldArm;
 }
 
-// Locks the handle to the chamber client rect (Win32 ::ClipCursor) and hides it. Never calls
-// CaptureMouse() / WarpPointer(): a pointer grab breaks WM hotkeys on X11 and is a no-op on Wayland.
+// Locks the handle to a 1 px rail on the paddle vertical center (Win32 ::ClipCursor) and hides it.
+// Never calls CaptureMouse() / WarpPointer(): a pointer grab breaks WM hotkeys on X11 and is a no-op
+// on Wayland.
 bool RenderWindow::applyMouseLock()
 {
 #if !defined( WXFORTRESS_TESTING )
@@ -649,7 +650,7 @@ bool RenderWindow::applyMouseLock()
     if ( !top )
         return false;
     const HWND topHwnd = static_cast<HWND>( top->GetHWND() );
-    if ( ::GetForegroundWindow() != topHwnd )
+    if ( !topHwnd || ::GetForegroundWindow() != topHwnd )
         return false;
 
     const HWND hwnd = static_cast<HWND>( GetHWND() );
@@ -672,43 +673,68 @@ bool RenderWindow::applyMouseLock()
     const HMONITOR monitor = ::MonitorFromWindow( hwnd, MONITOR_DEFAULTTONEAREST );
     if ( !monitor || !::GetMonitorInfoW( monitor, &mi ) )
         return false;
-    RECT clipped {};
-    if ( !::IntersectRect( &clipped, &screenRc, &mi.rcMonitor ) )
+    RECT visibleRc {};
+    if ( !::IntersectRect( &visibleRc, &screenRc, &mi.rcMonitor ) )
         return false;
-    if ( ( clipped.right - clipped.left ) < InputPolicy::kMinLockExtentPx ||
-         ( clipped.bottom - clipped.top ) < InputPolicy::kMinLockExtentPx )
+    if ( ( visibleRc.right - visibleRc.left ) < InputPolicy::kMinLockExtentPx ||
+         ( visibleRc.bottom - visibleRc.top ) < InputPolicy::kMinLockExtentPx )
         return false;
 
-    // Keep the cursor off the outer window border and the control panel seam.
-    if ( ( clipped.right - clipped.left ) >= InputPolicy::kMinLockExtentPx + 2 )
+    // Active play reads only the X coordinate: pin the handle to the paddle center, inset by half the
+    // paddle width, so the handle never leaves the paddle and has no dead zone at the walls.
+    InputPolicy::PaddleRailResult rail {};
+    if ( m_shapesManager )
     {
+        const Shapes::Physics::Vec2 arena = m_shapesManager->arenaSize();
+        const Shapes::Physics::Aabb paddle = m_shapesManager->paddleBounds();
+        InputPolicy::PaddleRailInput railIn {};
+        railIn.screenClient = {
+            static_cast<int>( screenRc.left ), static_cast<int>( screenRc.top ),
+            static_cast<int>( screenRc.right ), static_cast<int>( screenRc.bottom ) };
+        railIn.visibleClient = {
+            static_cast<int>( visibleRc.left ), static_cast<int>( visibleRc.top ),
+            static_cast<int>( visibleRc.right ), static_cast<int>( visibleRc.bottom ) };
+        railIn.arenaWidth = arena.x;
+        railIn.arenaHeight = arena.y;
+        railIn.paddleX = paddle.x;
+        railIn.paddleY = paddle.y;
+        railIn.paddleWidth = paddle.w;
+        railIn.paddleHeight = paddle.h;
+        rail = InputPolicy::computePaddleCenterRail( railIn );
+    }
+
+    RECT clipped = visibleRc;
+    if ( rail.valid )
+    {
+        clipped.left = rail.clipRect.left;
+        clipped.top = rail.clipRect.top;
+        clipped.right = rail.clipRect.right;
+        clipped.bottom = rail.clipRect.bottom;
+    }
+    else
+    {
+        // Fallback: the visible chamber, off the outer window border (still non-empty).
         ++clipped.left;
-        --clipped.right;
-    }
-
-    // Active play reads only the X coordinate: pin Y to a thin rail inside the lower chamber (above
-    // the paddle), so vertical sweeps never reach the title bar or the taskbar.
-    const LONG height = clipped.bottom - clipped.top;
-    if ( height >= 40 )
-    {
-        LONG railY = clipped.top + ( height * 3 ) / 4;
-        railY = ( std::max )( railY, static_cast<LONG>( clipped.top + 16 ) );
-        railY = ( std::min )( railY, static_cast<LONG>( clipped.bottom - 16 ) );
-        clipped.top = railY - 2;
-        clipped.bottom = railY + 2;
-    }
-    else if ( height >= 4 )
-    {
         ++clipped.top;
+        --clipped.right;
         --clipped.bottom;
     }
 
+    // Lock entry only: put the handle on the current paddle center, so the paddle never jumps on the
+    // first RUN frame. A re-clip of an existing lock (self-heal, resize, move) never warps the cursor.
+    if ( !m_mouseLocked && rail.valid )
+        ::SetCursorPos( rail.snapX, rail.snapY );
     if ( !::ClipCursor( &clipped ) )
         return false;
     m_activeClipRect = clipped;
     #endif
+    #if defined( __WXMSW__ )
+    // Hide at once, on every (re)lock, without waiting for the next WM_SETCURSOR.
+    ::SetCursor( nullptr );
+    #else
     if ( !m_mouseLocked )
         SetCursor( wxCursor( wxCURSOR_BLANK ) );
+    #endif
     m_mouseLocked = true;
     m_mouseLockArmed = false;
     return true;
@@ -728,11 +754,30 @@ void RenderWindow::releaseMouseLock()
         m_activeClipRect = RECT {};
     #endif
         SetCursor( wxNullCursor );
+    #if defined( __WXMSW__ )
+        // Show the arrow at once (Pause / Game Over), but never over another window (Alt+Tab).
+        POINT cursorPos {};
+        if ( !IsBeingDeleted() && isCursorInsideClient() && ::GetCursorPos( &cursorPos ) &&
+             ::WindowFromPoint( cursorPos ) == static_cast<HWND>( GetHWND() ) )
+            ::SetCursor( ::LoadCursorW( nullptr, IDC_ARROW ) );
+    #endif
 #endif
         m_mouseLocked = false;
     }
     m_mouseLockArmed = false;
 }
+
+#if defined( __WXMSW__ ) && !defined( WXFORTRESS_TESTING )
+WXLRESULT RenderWindow::MSWWindowProc( WXUINT message, WXWPARAM wParam, WXLPARAM lParam )
+{
+    if ( message == WM_SETCURSOR && m_mouseLocked && LOWORD( lParam ) == HTCLIENT )
+    {
+        ::SetCursor( nullptr );
+        return 1;
+    }
+    return wxGLCanvas::MSWWindowProc( message, wParam, lParam );
+}
+#endif
 
 // Self-healing lock: Windows may silently drop or widen the ClipCursor rect (UAC prompt, Ctrl+Alt+Del,
 // another app calling ClipCursor) without any focus event while m_mouseLocked stays true.
