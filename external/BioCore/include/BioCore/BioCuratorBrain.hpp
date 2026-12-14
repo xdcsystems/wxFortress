@@ -113,9 +113,11 @@ public:
     // Rebuilds the canonical preset (topology, weights, rest state) with a fresh engine.
     void reset(uint64_t seed);
 
-    // Advances bio_duration_ms of biological time. Allocation-free after the first tick. The
-    // flag holds and the 200 ms readout window carry over between calls, so 8 x 25 ms with the
-    // flags on the first call only reproduce 1 x 200 ms exactly (same kicks, same RNG draws).
+    // Advances bio_duration_ms of biological time (rounded to whole fast steps). Allocation-free
+    // after the first tick. The flag holds and the 200 ms readout window carry over between calls,
+    // so 8 x 25 ms (or 4 x 50, 2 x 100) with the flags on the first call only reproduce 1 x 200 ms
+    // exactly (same kicks, same RNG draws). The holds drain by the time actually stepped, and a hold
+    // that runs out inside a call splits it there, so any call equals the shorter calls it spans.
     CuratorStepResult stepSync(double bio_duration_ms, const CuratorInput& in, double dt_fast_ms = kCuratorDtFast_ms);
 
     // Synaptic tagging and capture, early-phase decay, pruning and sprouting over

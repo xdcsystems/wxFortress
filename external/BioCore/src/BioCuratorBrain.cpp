@@ -72,11 +72,17 @@ constexpr double kDaRef_mM = 2.0e-4;     // normalized level 0.5 at the tonic re
 constexpr double kHtRef_mM = 5.0e-5;
 constexpr double kEcbRef_mM = 2.5e-4;
 constexpr double kDominantMin = 0.6;
-// Sustained resonance (x4+ chain: resonance_norm = (mult - 1) / 7 >= 3 / 7) adds a gentle tonic VTA
-// drive, ramping linearly from the x4 threshold to kVtaStreak_hz at x8.
+// Sustained resonance (x4+ chain: resonance_norm = (mult - 1) / 7, x4 = 3 / 7 = 0.4286, x3 = 2 / 7 stays
+// out) adds a gentle tonic VTA drive: kVtaStreakX4_hz on reaching x4, ramping linearly to kVtaStreakX8_hz
+// at x8. It stays well below the phasic reward burst so the streak never saturates the DA pool.
 constexpr double kVtaStreakResMin = 0.42;
-constexpr double kVtaStreak_hz = 48.0;
+constexpr double kVtaStreakResX4 = 3.0 / 7.0;
+constexpr double kVtaStreakX4_hz = 8.0;
+constexpr double kVtaStreakX8_hz = 24.0;
+static_assert(kVtaStreakResMin < kVtaStreakResX4 && kVtaStreakX4_hz < kVtaStreakX8_hz && kVtaStreakX8_hz < kVtaReward_hz,
+              "the streak drive steps in at x4 and stays below the reward burst");
 constexpr uint32_t kCuratorWinMagic = 0x31575243u;   // "CRW1": readout window + flag holds tail
+constexpr double kMaxDtFast_ms = 0.1;                 // BioEngine::setDtFast() ceiling
 static_assert(CURATOR_FLAG_REWARD == 1u << 0 && CURATOR_FLAG_PUNISH == 1u << 1 && CURATOR_FLAG_STAGE_CLEARED == 1u << 2 &&
                   CURATOR_FLAG_LIFE_LOST == 1u << 3 && detail::kFlagHoldSlots == 4u,
               "flag bit b is hold slot b");
@@ -317,7 +323,8 @@ void applyInput(CuratorState& st, const CuratorInput& in) noexcept {
     const double stage = static_cast<double>((std::min)(in.stage_index, 10u)) / 10.0;
     const bool reward = st.flag_hold_ms[0] > 0.0, punish = st.flag_hold_ms[1] > 0.0;
     const bool cleared = st.flag_hold_ms[2] > 0.0, lost = st.flag_hold_ms[3] > 0.0;
-    const double streak = res >= kVtaStreakResMin ? (res - kVtaStreakResMin) / (1.0 - kVtaStreakResMin) : 0.0;
+    const double streak_ramp = clamp01((res - kVtaStreakResX4) / (1.0 - kVtaStreakResX4));
+    const double streak_hz = res >= kVtaStreakResMin ? kVtaStreakX4_hz + (kVtaStreakX8_hz - kVtaStreakX4_hz) * streak_ramp : 0.0;
 
     std::array<double, kN> hz{};
     for (uint32_t n = 0; n < kN; ++n) hz[n] = kCuratorCells[n].base_hz;
@@ -330,7 +337,7 @@ void applyInput(CuratorState& st, const CuratorInput& in) noexcept {
     hz[12] += 14.0 * br + 5.0 * dry;            // Defense column
     hz[13] += 6.0 * gap + 5.0 * stage;          // Stage escalators
     hz[14] += 6.0 * gap + 5.0 * stage;
-    const double vta = 8.0 * sk + kVtaStreak_hz * streak + (reward ? kVtaReward_hz : 0.0);
+    const double vta = 8.0 * sk + streak_hz + (reward ? kVtaReward_hz : 0.0);
     hz[16] = (std::max)(0.0, hz[16] + vta - (punish ? 3.5 : 0.0));   // reward burst / punishment pause
     hz[17] = (std::max)(0.0, hz[17] + vta - (punish ? 3.5 : 0.0));
     hz[18] += 4.0 * res + (cleared ? 8.0 : 0.0);
@@ -389,6 +396,56 @@ uint64_t windowMask(const CuratorState& st, uint32_t n) noexcept {
 
 // total_spikes: the somatic spikes of this call. Every other spike readout is taken from the
 // rolling 200 ms window, so a 25 ms call sees the same evidence as a 200 ms one.
+// Runs `steps` fast steps with the current kick rates: background drive, spike detection into the
+// per-call counters and the readout window, and the slow-step neuromodulation.
+void runFastSteps(CuratorState& st, uint64_t steps, uint32_t kick_steps, double& tick_err) noexcept {
+    BioEngine& e = st.engine;
+    PlasticitySoA& P = e.plasticity();
+    const SegmentHotSoA& H = e.hot();
+    const double dt = e.dtFast();
+    for (uint64_t k = 0; k < steps; ++k) {
+        // Readout window: a full head bin hands over to the oldest one (cleared) before the step.
+        if (st.win_bin_elapsed_ms >= detail::kReadoutBin_ms - 1e-9) {
+            st.win_head = (st.win_head + 1u) % detail::kReadoutBins;
+            for (auto& bins : st.win_bin_spikes) bins[st.win_head] = 0u;
+            st.win_bin_elapsed_ms = (std::max)(0.0, st.win_bin_elapsed_ms - detail::kReadoutBin_ms);
+        }
+        driveStep(st, kick_steps);
+        e.stepFast();
+        for (uint32_t n = 0; n < kN; ++n) {
+            const double v = H.V_m[st.cells[n].soma];
+            if (st.above[n] != 0u) {
+                if (v < kSpikeOff_mV) st.above[n] = 0u;   // re-armed below the hysteresis level
+                continue;
+            }
+            if (v > kSpikeOn_mV) {
+                st.above[n] = 1u;
+                ++st.tick_spikes[n];
+                ++st.slow_spikes[n];
+                ++P.spike_window[n];
+                uint8_t& bin = st.win_bin_spikes[n][st.win_head];
+                if (bin < 0xFFu) ++bin;
+            }
+        }
+        st.win_bin_elapsed_ms += dt;
+        st.win_total_ms = (std::min)(kCuratorTick_ms, st.win_total_ms + dt);
+        if (e.slowStepCount() != st.last_slow_step) {
+            st.last_slow_step = e.slowStepCount();
+            onSlowStep(st, static_cast<double>(e.slowRatio()) * dt);
+            tick_err = (std::max)(tick_err, conservationError(st));
+        }
+    }
+}
+
+// Fast steps until the earliest armed flag hold expires (at least one), capped at `left`.
+uint64_t stepsToHoldExpiry(const CuratorState& st, double dt, uint64_t left) noexcept {
+    uint64_t chunk = left;
+    for (const double h : st.flag_hold_ms) {
+        if (h > 0.0) chunk = (std::min)(chunk, static_cast<uint64_t>((std::max)(1LL, std::llround(h / dt))));
+    }
+    return chunk;
+}
+
 CuratorStepResult makeResult(CuratorState& st, double tick_err) noexcept {
     CuratorStepResult r;
     std::array<uint32_t, kN> win{};
@@ -520,11 +577,13 @@ bool readCuratorWindow(CuratorState& st, detail::SnapReader& rd) {
     uint32_t magic = 0, head = 0;
     double elapsed = 0.0, total = 0.0;
     std::array<double, detail::kFlagHoldSlots> hold{};
-    // The head bin may exceed 5 ms by less than one fast step (it advances before the next step).
-    const double max_elapsed = detail::kReadoutBin_ms + st.engine.dtFast();
+    // The head bin may exceed 5 ms by less than one fast step (it advances before the next step); bound
+    // it by the largest step BioEngine::setDtFast accepts, so a state saved at any dtFast loads back.
+    // The head bin never holds more time than the whole window.
+    const double max_elapsed = detail::kReadoutBin_ms + kMaxDtFast_ms;
     if (!rd.u32(magic) || magic != kCuratorWinMagic || !rd.f64sIn(hold.data(), hold.size(), 0.0, kCuratorFlagHold_ms) ||
         !rd.u32(head) || head >= detail::kReadoutBins || !rd.f64(elapsed) || !(elapsed >= 0.0 && elapsed <= max_elapsed) ||
-        !rd.f64(total) || !(total >= 0.0 && total <= kCuratorTick_ms)) {
+        !rd.f64(total) || !(total >= 0.0 && total <= kCuratorTick_ms) || elapsed > total + 1e-9) {
         return false;
     }
     std::array<std::array<uint8_t, detail::kReadoutBins>, kN> bins{};
@@ -768,44 +827,28 @@ CuratorStepResult BioCuratorBrain::stepSync(double bio_duration_ms, const Curato
     const double dt = e.dtFast();
     const uint64_t steps = static_cast<uint64_t>(std::llround(dur / dt));
     for (uint32_t n = 0; n < kN; ++n) st.tick_spikes[n] = 0u;
-    PlasticitySoA& P = e.plasticity();
-    const SegmentHotSoA& H = e.hot();
     double tick_err = 0.0;
     const uint32_t kick_steps = static_cast<uint32_t>((std::max)(1LL, std::llround(kKick_ms / dt)));
-    for (uint64_t k = 0; k < steps; ++k) {
-        // Readout window: a full head bin hands over to the oldest one (cleared) before the step.
-        if (st.win_bin_elapsed_ms >= detail::kReadoutBin_ms - 1e-9) {
-            st.win_head = (st.win_head + 1u) % detail::kReadoutBins;
-            for (auto& bins : st.win_bin_spikes) bins[st.win_head] = 0u;
-            st.win_bin_elapsed_ms = (std::max)(0.0, st.win_bin_elapsed_ms - detail::kReadoutBin_ms);
-        }
-        driveStep(st, kick_steps);
-        e.stepFast();
-        for (uint32_t n = 0; n < kN; ++n) {
-            const double v = H.V_m[st.cells[n].soma];
-            if (st.above[n] != 0u) {
-                if (v < kSpikeOff_mV) st.above[n] = 0u;   // re-armed below the hysteresis level
-                continue;
-            }
-            if (v > kSpikeOn_mV) {
-                st.above[n] = 1u;
-                ++st.tick_spikes[n];
-                ++st.slow_spikes[n];
-                ++P.spike_window[n];
-                uint8_t& bin = st.win_bin_spikes[n][st.win_head];
-                if (bin < 0xFFu) ++bin;
+    // The holds drain by the biological time actually stepped (a call too short for one step keeps
+    // them). A hold that runs out inside the call splits it there: the rest runs with that flag off,
+    // exactly as the next, shorter call would (25 ms -> 200 ms recovery, calls over 200 ms).
+    uint64_t done = 0;
+    while (done < steps) {
+        const uint64_t chunk = stepsToHoldExpiry(st, dt, steps - done);
+        runFastSteps(st, chunk, kick_steps, tick_err);
+        done += chunk;
+        const double stepped = static_cast<double>(chunk) * dt;
+        bool expired = false;
+        for (double& h : st.flag_hold_ms) {
+            if (h <= 0.0) continue;
+            h -= stepped;
+            if (h < 0.5 * dt) {
+                h = 0.0;
+                expired = true;
             }
         }
-        st.win_bin_elapsed_ms += dt;
-        st.win_total_ms = (std::min)(kCuratorTick_ms, st.win_total_ms + dt);
-        if (e.slowStepCount() != st.last_slow_step) {
-            st.last_slow_step = e.slowStepCount();
-            onSlowStep(st, static_cast<double>(e.slowRatio()) * dt);
-            tick_err = (std::max)(tick_err, conservationError(st));
-        }
+        if (expired && done < steps) applyInput(st, in);
     }
-    // The holds expire after 200 ms of biological time (one nominal call, eight 25 ms calls).
-    for (double& h : st.flag_hold_ms) h = (std::max)(0.0, h - dur);
     tick_err = (std::max)(tick_err, conservationError(st));
     st.last = makeResult(st, tick_err);
     ++st.ticks;

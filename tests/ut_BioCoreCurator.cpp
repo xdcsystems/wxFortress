@@ -1132,6 +1132,23 @@ TEST(BioCuratorBridge, Scaled25ms_WallTimeReliefAndPositiveRebound) {
     s.resonanceNorm = nan;
     s.skillShotImpulse = nan;
     EXPECT_FALSE(isPositiveStreak(s));
+    // Any non-finite observation is rejected, even one that would otherwise pass its threshold.
+    const double inf = std::numeric_limits<double>::infinity();
+    s = streakInput();
+    s.breachImpulse = -inf;
+    EXPECT_FALSE(isPositiveStreak(s));
+    s = streakInput();
+    s.resonanceNorm = inf;
+    EXPECT_FALSE(isPositiveStreak(s));
+    s.resonanceNorm = -inf;
+    EXPECT_FALSE(isPositiveStreak(s));
+    s = streakInput();
+    s.skillShotImpulse = inf;
+    EXPECT_FALSE(isPositiveStreak(s));
+    s.resonanceNorm = 0.0;
+    EXPECT_FALSE(isPositiveStreak(s));   // the skill shot alone would qualify
+    s.skillShotImpulse = 0.9;
+    EXPECT_TRUE(isPositiveStreak(s));
     EXPECT_NEAR(erodeStreakRelief(1.0f, 200.0), 0.72f, 0.005f);
     EXPECT_NEAR(erodeStreakRelief(0.8f, 200.0), 0.8f * std::exp(-200.0f / static_cast<float>(kStreakReliefTauMs)), 1e-6f);
     EXPECT_FLOAT_EQ(erodeStreakRelief(0.5f, 0.0), 0.5f);
@@ -1244,6 +1261,7 @@ TEST(BioCuratorBridge, Fuzz_50kSteps_NoNaN_Bounded_Conserved) {
     constexpr int kSteps = 50000;
     constexpr int kBridgeEvery = 400;   // 125 real bridge ticks
     constexpr int kBrainEvery = 200;    // 250 brain sub-steps
+    constexpr uint32_t kConsolidateEvery = 25;   // brain sub-steps between offline consolidations
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
     BioCore::BioRng rng(0xF022A5EEDull);
@@ -1292,9 +1310,23 @@ TEST(BioCuratorBridge, Fuzz_50kSteps_NoNaN_Bounded_Conserved) {
     BioCuratorBridge bridge;
     ASSERT_TRUE(bridge.openForTest(BridgeConfig{}));
     std::array<uint32_t, 4> tiers{};
-    uint32_t reopened = 0, bridgeTicks = 0, brainSteps = 0;
+    uint32_t reopened = 0, bridgeTicks = 0, brainSteps = 0, consolidations = 0, longCalls = 0, idleCalls = 0;
     BioCore::BioCuratorBrain brain(0xF022ull);
+    // Brain call durations: mostly the scaled tiers' 0.05 .. 25 ms, sometimes a duration too short for
+    // one fast step (0, NaN, 0.02 ms), an odd one (2.53 ms), or a recovery / long call (50 .. 300 ms).
     const double subMs[] = {0.05, 0.5, 2.5, 5.0, 12.5, 25.0};
+    const auto brainCallMs = [&]() {
+        const double u = uni();
+        if (u < 0.02) return 300.0;
+        if (u < 0.04) return 200.0;
+        if (u < 0.08) return 50.0;
+        if (u < 0.12) return 0.0;
+        if (u < 0.16) return nan;
+        if (u < 0.20) return 0.02;
+        if (u < 0.24) return 2.53;
+        return subMs[static_cast<std::size_t>(uni() * 6.0) % 6u];
+    };
+    constexpr uint32_t kPoolSlots = BioCore::kCuratorInitialSynapses + BioCore::kCuratorSpareExc + BioCore::kCuratorSpareInh;
     const auto t0 = std::chrono::steady_clock::now();
 
     for (int i = 0; i < kSteps; ++i) {
@@ -1345,6 +1377,9 @@ TEST(BioCuratorBridge, Fuzz_50kSteps_NoNaN_Bounded_Conserved) {
             if (u >= 0.75 && u < 0.85) cost = 10.0;         // recover toward Nominal
             if (u >= 0.85 && u < 0.93) cost = kOverrunMs + 100.0;   // overrun at the floor -> Cooldown
             if (u >= 0.93) cost = kCooldownMs / 2.0;       // count a Cooldown down
+            const double v = uni();
+            if (v < 0.03) cost = nan;                       // a broken clock reading
+            if (v >= 0.03 && v < 0.06) cost = -1.0;
             const CuratorAdvice a = bridge.stepForTest(snapshot(0.004), cost, fresh);
             ++bridgeTicks;
             ++tiers[static_cast<std::size_t>(a.tier)];
@@ -1381,8 +1416,20 @@ TEST(BioCuratorBridge, Fuzz_50kSteps_NoNaN_Bounded_Conserved) {
             ci.record_gap_norm = in.recordGapNorm;
             ci.stage_index = in.stageIndex;
             ci.flags = in.flags;
-            const BioCore::CuratorStepResult r = brain.stepSync(subMs[static_cast<std::size_t>(uni() * 6.0) % 6u], ci);
+            std::array<double, BioCore::kCuratorFlagBits> hold0{};
+            for (uint32_t bit = 0; bit < BioCore::kCuratorFlagBits; ++bit) hold0[bit] = brain.flagHoldMs(bit);
+            const uint64_t fast0 = brain.engine().fastStepCounter();
+            const double callMs = brainCallMs();
+            const BioCore::CuratorStepResult r = brain.stepSync(callMs, ci);
             ++brainSteps;
+            longCalls += callMs > BioCore::kCuratorTick_ms ? 1u : 0u;
+            if (brain.engine().fastStepCounter() == fast0) {   // no step taken: the holds are only (re)armed
+                ++idleCalls;
+                for (uint32_t bit = 0; bit < BioCore::kCuratorFlagBits; ++bit) {
+                    const double want = (ci.flags & (1u << bit)) != 0u ? BioCore::kCuratorFlagHold_ms : hold0[bit];
+                    ASSERT_EQ(brain.flagHoldMs(bit), want) << "brain step " << brainSteps << " (" << callMs << " ms) bit " << bit;
+                }
+            }
             ASSERT_TRUE(std::isfinite(r.mean_firing_rate_hz) && std::isfinite(r.synchrony_index) &&
                         std::isfinite(r.stage_pressure_bias) && std::isfinite(r.da_level) && std::isfinite(r.serotonin_level) &&
                         std::isfinite(r.ecb_level) && std::isfinite(r.ne_level));
@@ -1397,17 +1444,32 @@ TEST(BioCuratorBridge, Fuzz_50kSteps_NoNaN_Bounded_Conserved) {
                 ASSERT_GE(brain.flagHoldMs(bit), 0.0);
                 ASSERT_LE(brain.flagHoldMs(bit), BioCore::kCuratorFlagHold_ms);
             }
+            // Offline consolidation (tagging / capture, pruning, sprouting) between play sessions.
+            if (brainSteps % kConsolidateEvery == 0u) {
+                const BioCore::ConsolidationStats cs = brain.consolidateStep(pick(1000.0, 30000.0));
+                ++consolidations;
+                ASSERT_EQ(cs.active_synapses, brain.activeSynapses());
+                ASSERT_LE(brain.activeSynapses(), BioCore::kCuratorMaxSynapses);
+                ASSERT_EQ(brain.activeSynapses() + brain.freeExcitatorySlots() + brain.freeInhibitorySlots(), kPoolSlots)
+                    << "synapse pool leak after consolidation " << consolidations;
+                ASSERT_LE(brain.conservationErrorNow(), 1e-9) << "after consolidation " << consolidations;
+                ASSERT_LE(brain.worstConservationError(), 1e-9);
+            }
         }
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::printf("[curator] fuzz: %d steps in %.0f ms, %u streak ticks, %u bridge ticks (Nominal %u / Scaled %u / Cooldown %u / "
-                "Disabled %u, %u re-opened), %u brain sub-steps, worst conservation %.3e\n",
-                kSteps, ms, streaks, bridgeTicks, tiers[0], tiers[1], tiers[2], tiers[3], reopened, brainSteps,
-                brain.worstConservationError());
+                "Disabled %u, %u re-opened), %u brain calls (%u > 200 ms, %u without a step), %u consolidations "
+                "(%zu active synapses), worst conservation %.3e\n",
+                kSteps, ms, streaks, bridgeTicks, tiers[0], tiers[1], tiers[2], tiers[3], reopened, brainSteps, longCalls, idleCalls,
+                consolidations, brain.activeSynapses(), brain.worstConservationError());
     EXPECT_GT(streaks, 1000u);
     EXPECT_GT(tiers[static_cast<std::size_t>(WatchdogTier::Nominal)], 0u);
     EXPECT_GT(tiers[static_cast<std::size_t>(WatchdogTier::Scaled)], 0u);
     EXPECT_GT(tiers[static_cast<std::size_t>(WatchdogTier::Cooldown)], 0u);
+    EXPECT_GT(longCalls, 0u);
+    EXPECT_GT(idleCalls, 0u);
+    EXPECT_GE(consolidations, 5u);
     EXPECT_LE(brain.worstConservationError(), 1e-9);
     bridge.stop();
 }

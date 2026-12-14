@@ -193,9 +193,13 @@ namespace BioCurator
 
     inline bool isPositiveStreak( const InputSnapshot& in ) noexcept
     {
+        // A non-finite observation (NaN or +-Inf) is never a streak: tick() would otherwise erode the
+        // relief before inputFinite() rejects the snapshot.
+        if ( !std::isfinite( in.breachImpulse ) || !std::isfinite( in.resonanceNorm ) || !std::isfinite( in.skillShotImpulse ) )
+            return false;
         if ( ( in.flags & ( CURATOR_FLAG_LIFE_LOST | CURATOR_FLAG_PUNISH ) ) != 0u )
             return false;
-        if ( !( in.breachImpulse < kStreakBreachMax ) ) // NaN is never a streak
+        if ( !( in.breachImpulse < kStreakBreachMax ) )
             return false;
         return in.resonanceNorm >= kStreakResonanceMin || in.skillShotImpulse > kStreakSkillShotMin;
     }
