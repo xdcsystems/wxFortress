@@ -1,0 +1,55 @@
+// Generated from src/Common/Version.cpp.in by cmake/GenerateVersion.cmake: do not edit.
+#include "Common/Version.h"
+
+namespace Version
+{
+    int majorVersion() noexcept
+    {
+        return @WXFORTRESS_VERSION_MAJOR@;
+    }
+
+    int minorVersion() noexcept
+    {
+        return @WXFORTRESS_VERSION_MINOR@;
+    }
+
+    int patchVersion() noexcept
+    {
+        return @WXFORTRESS_VERSION_PATCH@;
+    }
+
+    int tweakVersion() noexcept
+    {
+        return @WXFORTRESS_VERSION_TWEAK@;
+    }
+
+    bool isRelease() noexcept
+    {
+        return ( @WXFORTRESS_VERSION_IS_RELEASE@ != 0 );
+    }
+
+    bool isDirty() noexcept
+    {
+        return ( @WXFORTRESS_VERSION_IS_DIRTY@ != 0 );
+    }
+
+    const char* string() noexcept
+    {
+        return "@WXFORTRESS_VERSION_STRING@";
+    }
+
+    const char* windowTitle() noexcept
+    {
+        return "@WXFORTRESS_VERSION_WINDOW_TITLE@";
+    }
+
+    const char* numeric() noexcept
+    {
+        return "@WXFORTRESS_VERSION_NUMERIC@";
+    }
+
+    const char* gitHash() noexcept
+    {
+        return "@WXFORTRESS_GIT_HASH@";
+    }
+}

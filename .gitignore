@@ -21,3 +21,4 @@ md5sums
 build_tmp
 *.deb
 packages/
+external/ffmpeg/linux/.build/

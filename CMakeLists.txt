@@ -26,7 +26,21 @@ else(CMAKE_BUILD_TYPE STREQUAL Debug)
     set(BUILD_POSTFIX "")
 endif(CMAKE_BUILD_TYPE STREQUAL Debug)
 
+# Version: resolved here for project() and the initial generated files, then regenerated on every
+# build by the wxFortress_version target (see cmake/Version.cmake and cmake/GenerateVersion.cmake).
+set( WXFORTRESS_VERSION_OVERRIDE "" CACHE STRING "Override wxFortress version (bypasses Git)" )
+option( WXFORTRESS_VERSION_DIRTY_CHECK "Append dirty suffix when tracked files are modified" ON )
+
 include( "${CMAKE_SOURCE_DIR}/cmake/Version.cmake" )
+
+find_package( Git QUIET )
+wxfortress_resolve_version(
+    SOURCE_DIR "${CMAKE_SOURCE_DIR}"
+    GIT_EXECUTABLE "${GIT_EXECUTABLE}"
+    VERSION_OVERRIDE "${WXFORTRESS_VERSION_OVERRIDE}"
+    DIRTY_CHECK "${WXFORTRESS_VERSION_DIRTY_CHECK}"
+)
+message( STATUS "wxFortress version: ${WXFORTRESS_VERSION_STRING} (Debian: ${WXFORTRESS_VERSION_DEBIAN})" )
 
 project( ${NAME}
     VERSION ${WXFORTRESS_VERSION_MAJOR}.${WXFORTRESS_VERSION_MINOR}.${WXFORTRESS_VERSION_PATCH}.${WXFORTRESS_VERSION_TWEAK}
@@ -34,16 +48,30 @@ project( ${NAME}
     LANGUAGES C CXX
 )
 
-configure_file(
-    "${CMAKE_SOURCE_DIR}/src/Common/Version.h.in"
-    "${CMAKE_BINARY_DIR}/generated/Common/Version.h"
-    @ONLY
+# Build trees configured before build-time versioning hold a stale configure-time Version.h.
+file( REMOVE "${CMAKE_BINARY_DIR}/generated/Common/Version.h" )
+
+if( WIN32 )
+    set( WXFORTRESS_GENERATE_RC 1 )
+else()
+    set( WXFORTRESS_GENERATE_RC 0 )
+endif()
+
+# Initial generation so the files exist right after configure.
+wxfortress_write_version_files(
+    SOURCE_DIR "${CMAKE_SOURCE_DIR}"
+    BINARY_DIR "${CMAKE_BINARY_DIR}"
+    GENERATE_RC "${WXFORTRESS_GENERATE_RC}"
 )
-file( WRITE "${CMAKE_BINARY_DIR}/wxFortress_version.txt"
-    "WXFORTRESS_VERSION_STRING=\"${WXFORTRESS_VERSION_STRING}\"\n"
-    "WXFORTRESS_VERSION_DEBIAN=\"${WXFORTRESS_VERSION_DEBIAN}\"\n"
-    "WXFORTRESS_VERSION_NUMERIC=\"${WXFORTRESS_VERSION_NUMERIC}\"\n"
+
+set( WXFORTRESS_VERSION_OUTPUTS
+    "${CMAKE_BINARY_DIR}/generated/Common/Version.cpp"
+    "${CMAKE_BINARY_DIR}/wxFortress_version.txt"
 )
+if( WXFORTRESS_GENERATE_RC )
+    list( APPEND WXFORTRESS_VERSION_OUTPUTS "${CMAKE_BINARY_DIR}/generated/wxFortress.rc" )
+endif()
+set_source_files_properties( ${WXFORTRESS_VERSION_OUTPUTS} PROPERTIES GENERATED TRUE )
 
 list( APPEND CMAKE_MODULE_PATH
     "${PROJECT_SOURCE_DIR}/external/.cmake/"
@@ -92,13 +120,36 @@ if( CMAKE_CXX_COMPILER_ID STREQUAL "GNU" )
     add_compile_options( "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include cstdint>" )
 endif()
 
+# Regenerates the version files on every build. BYPRODUCTS make Ninja restat the outputs:
+# configure_file() keeps unchanged files untouched, so an unchanged version recompiles nothing,
+# while a new commit or tag recompiles Version.cpp (and wxFortress.rc) in the same build.
+add_custom_target( wxFortress_version
+    COMMAND "${CMAKE_COMMAND}"
+        "-DWXFORTRESS_SOURCE_DIR=${CMAKE_SOURCE_DIR}"
+        "-DWXFORTRESS_BINARY_DIR=${CMAKE_BINARY_DIR}"
+        "-DWXFORTRESS_GENERATE_RC=${WXFORTRESS_GENERATE_RC}"
+        "-DGIT_EXECUTABLE=${WXFORTRESS_GIT_EXECUTABLE}"
+        "-DWXFORTRESS_VERSION_OVERRIDE=${WXFORTRESS_VERSION_OVERRIDE}"
+        "-DWXFORTRESS_VERSION_DIRTY_CHECK=${WXFORTRESS_VERSION_DIRTY_CHECK}"
+        -P "${CMAKE_SOURCE_DIR}/cmake/GenerateVersion.cmake"
+    BYPRODUCTS ${WXFORTRESS_VERSION_OUTPUTS}
+    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+    COMMENT "Updating wxFortress version"
+    VERBATIM
+)
+
+add_library( wxFortress_version_lib STATIC "${CMAKE_BINARY_DIR}/generated/Common/Version.cpp" )
+target_include_directories( wxFortress_version_lib PRIVATE "${CMAKE_SOURCE_DIR}/src" )
+target_compile_features( wxFortress_version_lib PRIVATE cxx_std_17 )
+if( MSVC )
+    target_compile_options( wxFortress_version_lib PRIVATE /W4 )
+elseif( CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" )
+    target_compile_options( wxFortress_version_lib PRIVATE -Wall -Wextra )
+endif()
+add_dependencies( wxFortress_version_lib wxFortress_version )
+
 if( WIN32 )
     enable_language( RC )
-    configure_file(
-        "${CMAKE_SOURCE_DIR}/resources/wxFortress.rc.in"
-        "${CMAKE_BINARY_DIR}/generated/wxFortress.rc"
-        @ONLY
-    )
     source_group( TREE "${CMAKE_CURRENT_SOURCE_DIR}/src" FILES ${SOURCE_HEADERS} ${SOURCE_FILES} )
 
     add_executable(
@@ -175,7 +226,6 @@ target_include_directories(
     ${FFMPEG_INCLUDE_DIRS}
     ${CMAKE_CURRENT_LIST_DIR}
     ${CMAKE_CURRENT_LIST_DIR}/src
-    "${CMAKE_BINARY_DIR}/generated"
 )
 
 target_link_libraries(
@@ -186,7 +236,13 @@ target_link_libraries(
     wx::gl
     OpenAL::OpenAL
     FFmpeg::FFmpeg
+    wxFortress_version_lib
 )
+
+if( WIN32 )
+    # generated/wxFortress.rc must be refreshed before the resource compiler runs.
+    add_dependencies( ${PROJECT_NAME} wxFortress_version )
+endif()
 
 # BioCore living AI Curator (enabled by default; pass -DWXFORTRESS_ENABLE_BIOCORE=OFF to disable).
 # external/BioCore itself is always built (ut_BioCore).
