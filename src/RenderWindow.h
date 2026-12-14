@@ -63,6 +63,9 @@ class RenderWindow final : public wxGLCanvas
         void init();
         void playIntro();
         void loadLevel( unsigned short level );
+        // Same-level retry after a lost life (lives > 0): keeps the surviving bricks and their HP,
+        // no map reload and no music restart; the next serve waits in NEWROUND as usual.
+        void retryCurrentRound();
         void resetBallSpeed();
         void resetStage();
         void syncScoreTelemetry( uint32_t currentScore, uint32_t hiScore, bool newRecord );
@@ -153,6 +156,7 @@ class RenderWindow final : public wxGLCanvas
         bool m_newRecordInRound { false };
         bool m_roundFinishedAwaitingNext { false };
         bool m_highSpeedTriggeredInRound { false };
+        StageDirector::RoundBreachTracker m_roundBreaches {}; // lives lost on the current level
 
         uint32_t m_currentScore { 0 };
         uint32_t m_hiScore { 0 };

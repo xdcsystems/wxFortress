@@ -45,8 +45,10 @@ using namespace Shapes;
 
 namespace
 {
-    constexpr float kInitialBallSpeedPxPerSec =
-        ( BEGIN_BALL_VELOCITY * 1000.0f ) / static_cast<float>( DEFAULT_DELTATIME ); // 187.5 px/s (3 px / 16 ms)
+    // Stage 1 launch speed (canonical baseSpeed floor; stages add StageProfile::startSpeedBonusPx).
+    // Snappier than the legacy 3 px / 16 ms = 187.5 px/s serve, well under kCanonicalMaxSpeed.
+    constexpr float kInitialBallSpeedPxPerSec = 245.0f;
+    static_assert( kInitialBallSpeedPxPerSec < Physics::kCanonicalMaxSpeed, "launch speed must stay below the canonical cap" );
 
     // BioCore Curator observation counters and hint gates.
     constexpr float kCuratorBrickRateTauSec = 2.0f;
@@ -71,6 +73,8 @@ ShapesManager::ShapesManager( wxWindow* parent, const rendererPtr& spriteRendere
     BallInstance primary {};
     primary.state.radius = m_ball->radius();
     m_balls.push_back( primary );
+    // Capsule drops (YELLOW containers, dry-bounce stall) never allocate in the 120 Hz step loop.
+    m_capsules.reserve( AiProtocols::kMaxActiveCapsules );
 
     // CLI flags are parsed once in App::OnInit() (any position: --no-biocore --robot works).
     if ( wxTheApp )
@@ -92,7 +96,7 @@ float ShapesManager::targetBioSpeedScale() const noexcept
 void ShapesManager::applyBallEffectiveSpeed( BallInstance& b ) noexcept
 {
     if ( !( b.baseSpeed > 0.0f ) || !std::isfinite( b.baseSpeed ) )
-        b.baseSpeed = std::clamp( m_currentBallSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
+        b.baseSpeed = Physics::clampCanonicalBaseSpeed( m_currentBallSpeed, m_arenaCfg.minSpeed );
     const float eff = Physics::effectiveBallSpeed(
         b.baseSpeed,
         m_protocols.isLimiterActive(),
@@ -100,7 +104,7 @@ void ShapesManager::applyBallEffectiveSpeed( BallInstance& b ) noexcept
         m_arenaCfg.minSpeed,
         m_arenaCfg.maxSpeed,
         AiProtocols::kLimiterMaxSpeed,
-        kInitialBallSpeedPxPerSec );
+        Physics::bioDampFloorSpeed( b.baseSpeed ) );
     Physics::Vec2& v = b.magLocked ? b.magLaunchVel : b.state.vel;
     v = Physics::normalizeSafe( v, { 0.35f, 0.93f } ) * eff;
 }
@@ -140,20 +144,7 @@ void ShapesManager::loadLevel( unsigned short level, unsigned short stage )
 {
     m_physBricksDirty = true;
     m_stage = stage;
-    m_resonance.reset();
-    m_paddleRecoil.reset();
-    m_protocols.reset();
-    m_capsules.clear();
-    m_smoothedPaddleVelX = 0.0f;
-    m_paddleSkillFlashSec = 0.0f;
-    m_pendingImpact = false;
-    m_pendingImpactMaxOrFinal = false;
-    m_pendingHighSpeedCapture = false;
-    m_pendingHighSpeedChainBlast = false;
-    m_pendingHighSpeedResonance = 1u;
-    m_plasmaPeakAnnounced = false;
-    m_roundSkillShots = 0u;
-    m_vectorCutAnnounced = false;
+    resetRoundTransients();
 
     // Progressive Stage 1 -> N escalation with bounded tension sawtooth ceiling
     const StageDirector::StageProfile stageProfile = StageDirector::profileForStage( m_stage );
@@ -198,6 +189,50 @@ void ShapesManager::loadLevel( unsigned short level, unsigned short stage )
     m_bricks->loadGrid( m_cachedBioGrid, stage );
 }
 
+void ShapesManager::resetRoundTransients() noexcept
+{
+    m_resonance.reset();
+    m_paddleRecoil.reset();
+    m_protocols.reset();
+    m_capsules.clear();
+    m_smoothedPaddleVelX = 0.0f;
+    m_paddleSkillFlashSec = 0.0f;
+    m_pendingImpact = false;
+    m_pendingImpactMaxOrFinal = false;
+    m_pendingHighSpeedCapture = false;
+    m_pendingHighSpeedChainBlast = false;
+    m_pendingHighSpeedResonance = 1u;
+    m_plasmaPeakAnnounced = false;
+    m_roundSkillShots = 0u;
+    m_vectorCutAnnounced = false;
+    m_pendingHighSpeedReactiveRed = false;
+    m_pendingHighSpeedBallCount = 1u;
+    m_paddleVelPeak.reset();
+    m_robotDryBounces = 0u;
+    m_dryBounceCapsuleDropped = false;
+}
+
+bool ShapesManager::resetForRetry()
+{
+    // Same fortress: the surviving bricks keep their positions and remaining HP (no map reload).
+    m_physBricksDirty = true;
+    m_isRoundCompleted = false;
+    stop();
+
+    // Cool down to the stage launch floor; the Bio-AI scale is re-synced at launch.
+    m_currentBallSpeed = Physics::clampCanonicalBaseSpeed(
+        StageDirector::retryLaunchSpeed( kInitialBallSpeedPxPerSec, m_stage ), m_arenaCfg.minSpeed );
+
+    // A single orb resting on the paddle, served again by the launch countdown.
+    if ( m_board )
+        updateBallPosition( m_board->bounds(), true );
+
+    std::size_t aliveBricks = 0u;
+    for ( const auto& brick : m_bricks->items() )
+        aliveBricks += brick->isAlive() ? 1u : 0u;
+    return StageDirector::retryCanResume( aliveBricks );
+}
+
 void ShapesManager::resetBallSpeed()
 {
     m_currentBallSpeed = kInitialBallSpeedPxPerSec;
@@ -226,15 +261,19 @@ bool ShapesManager::consumePendingImpact( bool& outMaxOrFinal ) noexcept
     return true;
 }
 
-bool ShapesManager::consumeRoundFinishTelemetry( bool& outLastKillChainBlast, unsigned int& outResonanceMult ) noexcept
+bool ShapesManager::consumeRoundFinishTelemetry( StageDirector::HighSpeedCaptureContext& outContext ) noexcept
 {
     if ( !m_pendingHighSpeedCapture )
         return false;
-    outLastKillChainBlast = m_pendingHighSpeedChainBlast;
-    outResonanceMult = m_pendingHighSpeedResonance;
+    outContext.lastKillWasChainBlast = m_pendingHighSpeedChainBlast;
+    outContext.lastKillWasReactiveRed = m_pendingHighSpeedReactiveRed;
+    outContext.resonanceMultiplier = m_pendingHighSpeedResonance;
+    outContext.activeBallCount = m_pendingHighSpeedBallCount;
     m_pendingHighSpeedCapture = false;
     m_pendingHighSpeedChainBlast = false;
+    m_pendingHighSpeedReactiveRed = false;
     m_pendingHighSpeedResonance = 1u;
+    m_pendingHighSpeedBallCount = 1u;
     return true;
 }
 
@@ -343,6 +382,34 @@ void ShapesManager::activateProtocol( AiProtocols::ProtocolKind kind )
     queueCommandEvent( m_eventHandler, wxEVT_PROTOCOL_ACTIVATED, static_cast<int>( kind ), enteredRisky ? 1L : 0L );
 }
 
+void ShapesManager::dropDryBounceCapsule()
+{
+    m_dryBounceCapsuleDropped = true;
+    const auto kind = Physics::dryBounceCapsulePrefersSplit( m_balls.size(), AiProtocols::kMaxBalls )
+        ? AiProtocols::ProtocolKind::Split
+        : AiProtocols::ProtocolKind::OverheatPierce;
+
+    // Upper-centre drop point, well above the paddle: a diegetic offer, never an auto-activation.
+    AiProtocols::ProtocolCapsule cap {};
+    cap.kind = kind;
+    cap.box = {
+        0.5f * ( m_arenaCfg.width - AiProtocols::kCapsuleWidth ),
+        m_arenaCfg.height * Physics::kDryBounceCapsuleDropHeightRatio,
+        AiProtocols::kCapsuleWidth,
+        AiProtocols::kCapsuleHeight
+    };
+    cap.fallSpeed = AiProtocols::kCapsuleFallSpeed * curatorStageProfile().capsuleFallScale;
+    cap.active = true;
+    m_capsules.push_back( cap );
+    m_protocols.spawnCooldownSec = ( std::max )( m_protocols.spawnCooldownSec, AiProtocols::kCapsuleSpawnCooldownSec );
+
+    m_particles->spawnBurst(
+        cap.box.center(),
+        0.0f,
+        10u,
+        glm::vec4( AiProtocols::capsuleTint( kind ), 1.0f ) );
+}
+
 Physics::Aabb ShapesManager::updateBallPosition( const Physics::Aabb& boardBounds, bool syncPrev )
 {
     if ( m_size.x < 1 || m_size.y < 1 )
@@ -418,7 +485,7 @@ void ShapesManager::initBallVelocity()
     // Launch cap: a clean clear never launches the next level above its start ceiling, and the
     // trimmed scale is the one kept in flight (no speed jump on the first brick hit).
     BallInstance& primary = m_balls.front();
-    primary.baseSpeed = std::clamp( m_currentBallSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
+    primary.baseSpeed = Physics::clampCanonicalBaseSpeed( m_currentBallSpeed, m_arenaCfg.minSpeed );
     m_appliedBioSpeedScale = Physics::launchBioSpeedScale(
         primary.baseSpeed,
         targetBioSpeedScale(),
@@ -430,7 +497,7 @@ void ShapesManager::initBallVelocity()
         m_arenaCfg.minSpeed,
         m_arenaCfg.maxSpeed,
         AiProtocols::kLimiterMaxSpeed,
-        kInitialBallSpeedPxPerSec );
+        Physics::bioDampFloorSpeed( primary.baseSpeed ) );
 
     const float rad = glm::radians( static_cast<float>( angleDeg ) );
     const Physics::Vec2 vel {
@@ -449,21 +516,7 @@ void ShapesManager::run( bool bNewRound )
     if ( bNewRound )
     {
         m_isRoundCompleted = false;
-        m_robotDryBounces = 0;
-        m_resonance.reset();
-        m_paddleRecoil.reset();
-        m_protocols.reset();
-        m_capsules.clear();
-        m_smoothedPaddleVelX = 0.0f;
-        m_paddleSkillFlashSec = 0.0f;
-        m_pendingImpact = false;
-        m_pendingImpactMaxOrFinal = false;
-        m_pendingHighSpeedCapture = false;
-        m_pendingHighSpeedChainBlast = false;
-        m_pendingHighSpeedResonance = 1u;
-        m_plasmaPeakAnnounced = false;
-        m_roundSkillShots = 0u;
-        m_vectorCutAnnounced = false;
+        resetRoundTransients();
 
         m_balls.clear();
         BallInstance primary {};
@@ -481,25 +534,11 @@ void ShapesManager::stop()
     m_state = State::STOPPED;
     clearPaddleKeys();
     m_isRoundCompleted = false;
-    m_robotDryBounces = 0;
     m_hasMouseTarget = false;
     m_particleSpawnAccum = 0.0f;
     m_particleOrbCursor = 0u;
     m_paddleState.speed = 0.0f;
-    m_resonance.reset();
-    m_paddleRecoil.reset();
-    m_protocols.reset();
-    m_capsules.clear();
-    m_smoothedPaddleVelX = 0.0f;
-    m_paddleSkillFlashSec = 0.0f;
-    m_pendingImpact = false;
-    m_pendingImpactMaxOrFinal = false;
-    m_pendingHighSpeedCapture = false;
-    m_pendingHighSpeedChainBlast = false;
-    m_pendingHighSpeedResonance = 1u;
-    m_plasmaPeakAnnounced = false;
-    m_roundSkillShots = 0u;
-    m_vectorCutAnnounced = false;
+    resetRoundTransients();
 
     if ( m_balls.empty() )
     {
@@ -720,6 +759,9 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
     const float paddleDeltaX = m_paddleState.box.x - prevPaddleX;
     m_smoothedPaddleVelX = Physics::smoothPaddleVelX(
         m_smoothedPaddleVelX, paddleDeltaX, dtSec, m_arenaCfg.paddleMaxSpeed );
+    // Skill Shot reads the recent 60 ms peak, so a crisp flick right before impact still counts.
+    m_paddleVelPeak.push( m_smoothedPaddleVelX, dtSec );
+    const float skillPaddleVelX = Physics::skillShotPaddleVelX( m_smoothedPaddleVelX, m_paddleVelPeak.peak() );
 
     if ( isRunning() )
     {
@@ -752,6 +794,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
             bool hitThreshold = false;
             bool hitMax = false;
             bool lastKillWasChainBlast = false;
+            bool lastKillWasReactiveRed = false;
 
             const float ballRadius = m_ball->radius();
             const unsigned int scoreMult = m_protocols.scoreMultiplier();
@@ -764,7 +807,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                 BallInstance& inst = m_balls[ ballIdx ];
                 inst.state.radius = ballRadius;
                 if ( !( inst.baseSpeed > 0.0f ) || !std::isfinite( inst.baseSpeed ) )
-                    inst.baseSpeed = std::clamp( m_currentBallSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
+                    inst.baseSpeed = Physics::clampCanonicalBaseSpeed( m_currentBallSpeed, m_arenaCfg.minSpeed );
 
                 if ( inst.magLocked )
                 {
@@ -792,7 +835,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                     dtSec,
                     m_arenaCfg,
                     paddleDeltaX,
-                    m_smoothedPaddleVelX,
+                    skillPaddleVelX,
                     pierceActive );
 
                 if ( ev.hitWall )
@@ -807,6 +850,12 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                     maxPaddleSpeed = ( std::max )( maxPaddleSpeed, ev.paddleImpactSpeed );
                     ++m_robotDryBounces;
                     m_resonance.onPaddleHit();
+
+                    // Endgame stall relief: one diegetic capsule per dry streak (the player chooses
+                    // whether to catch it).
+                    if ( Physics::shouldDropDryBounceCapsule(
+                             m_robotDryBounces, m_dryBounceCapsuleDropped, m_capsules.size(), AiProtocols::kMaxActiveCapsules ) )
+                        dropDryBounceCapsule();
 
                     if ( ev.skillShot )
                     {
@@ -844,15 +893,18 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                             m_appliedBioSpeedScale, targetBioSpeedScale(), allowDown );
                         if ( ev.skillShot )
                         {
-                            // Canonical Skill Shot burst (same cap rule as the paddle bounce).
-                            const float skillCap = ( std::max )( inst.baseSpeed, m_arenaCfg.skillShotMaxSpeed );
-                            inst.baseSpeed = std::clamp(
-                                ( std::min )( inst.baseSpeed * m_arenaCfg.skillShotSpeedMultiplier, skillCap ),
-                                m_arenaCfg.minSpeed,
-                                m_arenaCfg.maxSpeed );
+                            // Canonical Skill Shot burst, capped at the canonical 520 px/s ceiling.
+                            inst.baseSpeed = Physics::clampCanonicalBaseSpeed(
+                                inst.baseSpeed * m_arenaCfg.skillShotSpeedMultiplier, m_arenaCfg.minSpeed );
                             m_currentBallSpeed = inst.baseSpeed;
                         }
-                        if ( m_appliedBioSpeedScale != 1.0f || ev.skillShot || m_appliedBioSpeedScale != prevScale )
+                        // Dry-bounce anti-stall: contact-only canonical step from the 3rd dry bounce.
+                        const float preDryBase = inst.baseSpeed;
+                        inst.baseSpeed = Physics::dryBounceBoostedBaseSpeed( inst.baseSpeed, m_robotDryBounces, m_arenaCfg.minSpeed );
+                        const bool dryBoosted = inst.baseSpeed != preDryBase;
+                        if ( dryBoosted )
+                            m_currentBallSpeed = inst.baseSpeed;
+                        if ( m_appliedBioSpeedScale != 1.0f || ev.skillShot || dryBoosted || m_appliedBioSpeedScale != prevScale )
                             applyBallEffectiveSpeed( inst );
                     }
 
@@ -873,6 +925,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                     // stepBall() already mirrored direct hits into m_physBricks; resync next tick.
                     m_physBricksDirty = true;
                     m_robotDryBounces = 0;
+                    m_dryBounceCapsuleDropped = false;
                     unsigned int emBoostCount = 0u;
                     unsigned int directDestroyed = 0u;
                     std::vector<std::size_t> directRedDetonators;
@@ -973,6 +1026,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                                 directRedDetonators.push_back( idx );
 
                             lastKillWasChainBlast = false;
+                            lastKillWasReactiveRed = ( role == BrickMechanics::BrickRole::ReactiveCell );
                             awardDestruction( brick );
                         }
                     }
@@ -1014,6 +1068,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                             {
                                 brickList[ idx ]->kill();
                                 lastKillWasChainBlast = true;
+                                lastKillWasReactiveRed = false;
                                 awardDestruction( brickList[ idx ] );
                             }
                         }
@@ -1029,14 +1084,13 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                     }
 
                     // Canonical speed advance: per-brick step, then the PURPLE EM accelerator surge
-                    // (strictly clamped to arena maxSpeed). The flying speed is derived forward.
-                    float base = std::clamp(
+                    // (strictly clamped to the canonical 520 px/s ceiling). The flying speed is derived forward.
+                    float base = Physics::clampCanonicalBaseSpeed(
                         inst.baseSpeed + m_arenaCfg.speedStepOnBrick * static_cast<float>( directDestroyed ),
-                        m_arenaCfg.minSpeed,
-                        m_arenaCfg.maxSpeed );
+                        m_arenaCfg.minSpeed );
                     for ( unsigned int i = 0u; i < emBoostCount; ++i )
-                        base = BrickMechanics::applyEmBoost( base, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
-                    inst.baseSpeed = base;
+                        base = BrickMechanics::applyEmBoost( base, m_arenaCfg.minSpeed, Physics::kCanonicalMaxSpeed );
+                    inst.baseSpeed = Physics::clampCanonicalBaseSpeed( base, m_arenaCfg.minSpeed );
                     m_currentBallSpeed = inst.baseSpeed;
                     applyBallEffectiveSpeed( inst );
 
@@ -1076,7 +1130,12 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                 m_pendingImpactMaxOrFinal = true;
                 m_pendingHighSpeedCapture = true;
                 m_pendingHighSpeedChainBlast = lastKillWasChainBlast;
+                m_pendingHighSpeedReactiveRed = lastKillWasReactiveRed;
                 m_pendingHighSpeedResonance = m_resonance.multiplier();
+                unsigned int liveOrbs = 0u;
+                for ( std::size_t i = 0u; i < m_balls.size(); ++i )
+                    liveOrbs += ( m_lostFlags[ i ] == 0u ) ? 1u : 0u;
+                m_pendingHighSpeedBallCount = liveOrbs;
             }
             else
             {

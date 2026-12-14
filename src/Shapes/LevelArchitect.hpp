@@ -16,6 +16,7 @@
 //   4. ceiling channel    a path from the bottom row to the top row through empty, HALF, RED or
 //                         1-HP cells
 //   5. EHP budget         sum of initial HP <= maxEhpFor(level, stage)
+// Stage 1 Level 1 is synthesized under the tighter calibration budget (generationMaxEhp()).
 // Later phases only ever turn HP > 1 bricks into AQUA, so they never break earlier invariants.
 
 #include <algorithm>
@@ -113,6 +114,29 @@ namespace LevelArchitect
     inline uint32_t maxLiveFor( unsigned short level, unsigned short stage ) noexcept
     {
         return ( std::min )( kMaxLiveBricks, maxEhpFor( level, stage ) );
+    }
+
+    // Stage 1 Level 1 is the calibration level: generate() synthesizes it under a gentler budget
+    // (24..30 EHP, about 40..55 s of play) than the shared validation ceiling maxEhpFor( 1, 0 ).
+    inline constexpr uint32_t kCalibrationMaxLive = 28u;
+    inline constexpr uint32_t kCalibrationMaxEhp = 30u;
+
+    inline bool isCalibrationLevel( unsigned short level, unsigned short stage ) noexcept
+    {
+        return level <= 1u && stage == 0u;
+    }
+
+    // Synthesis budgets used by generate(); validate() keeps checking maxEhpFor() / maxLiveFor().
+    inline uint32_t generationMaxEhp( unsigned short level, unsigned short stage ) noexcept
+    {
+        const uint32_t cap = maxEhpFor( level, stage );
+        return isCalibrationLevel( level, stage ) ? ( std::min )( cap, kCalibrationMaxEhp ) : cap;
+    }
+
+    inline uint32_t generationMaxLive( unsigned short level, unsigned short stage ) noexcept
+    {
+        const uint32_t cap = maxLiveFor( level, stage );
+        return isCalibrationLevel( level, stage ) ? ( std::min )( cap, kCalibrationMaxLive ) : cap;
     }
 
     namespace detail
@@ -631,7 +655,9 @@ namespace LevelArchitect
             }
         }
 
-        inline void repairLiveCount( Grid& g, uint32_t maxLive )
+        // thinCheckerFirst: trim alternate (row + edge distance) cells first, so a sparse level keeps
+        // its full silhouette as an open checker instead of losing its top rows.
+        inline void repairLiveCount( Grid& g, uint32_t maxLive, bool thinCheckerFirst = false )
         {
             const uint32_t rows = static_cast<uint32_t>( g.size() );
             uint32_t live = countLive( g );
@@ -651,7 +677,9 @@ namespace LevelArchitect
 
             // Clear from the top rows down, centre first: filler, then armor / lanes, then roles.
             const auto order = orderedCells( g, [ & ]( const Cell& c ) {
-                return -static_cast<int>( c.r ) * 16 - static_cast<int>( edgeDistance( g[ c.r ], c.i ) );
+                const uint32_t u = edgeDistance( g[ c.r ], c.i );
+                const int checker = ( thinCheckerFirst && ( ( c.r + u ) % 2u ) == 0u ) ? 4096 : 0;
+                return checker - static_cast<int>( c.r ) * 16 - static_cast<int>( u );
             } );
             const auto clearTo = []( const Cell& ) { return kCodeNone; };
             const auto passes = std::array<int, 4> { 0, 1, 2, 3 };
@@ -990,11 +1018,12 @@ namespace LevelArchitect
 
         Grid grid = detail::synthesize( archetype, rows, g, rng );
 
-        const uint32_t maxEhp = maxEhpFor( safeLevelShort, stage );
+        const uint32_t maxEhp = generationMaxEhp( safeLevelShort, stage );
+        const uint32_t maxLive = generationMaxLive( safeLevelShort, stage );
         detail::repairGeometry( grid );
-        detail::repairLiveCount( grid, maxLiveFor( safeLevelShort, stage ) );
+        detail::repairLiveCount( grid, maxLive, isCalibrationLevel( safeLevelShort, stage ) );
         detail::repairRed( grid );
-        detail::repairYellow( grid, maxLiveFor( safeLevelShort, stage ) );
+        detail::repairYellow( grid, maxLive );
         detail::repairPurple( grid );
         detail::repairChannel( grid, stage );
         detail::repairEhp( grid, stage, maxEhp );

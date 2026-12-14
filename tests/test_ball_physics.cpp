@@ -5,7 +5,9 @@
 
 #include <gtest/gtest.h>
 
+#include "AiProtocols.hpp"
 #include "BallPhysics.hpp"
+#include "BrickMechanics.hpp"
 
 using namespace Shapes::Physics;
 
@@ -524,4 +526,131 @@ TEST_F( BallPhysicsTest, PredictLandingX_InvariantUnderBioSpeedScale )
             EXPECT_NEAR( computeRobotTargetX( b, paddle, bricks, cfg, 0 ), aimRef, 1e-3f );
         }
     }
+}
+
+TEST_F( BallPhysicsTest, CanonicalBaseSpeed_CappedAt520 )
+{
+    EXPECT_FLOAT_EQ( kCanonicalMaxSpeed, 520.0f );
+    EXPECT_FLOAT_EQ( kCanonicalMaxSpeed, cfg.skillShotMaxSpeed );
+    EXPECT_FLOAT_EQ( kCanonicalMaxSpeed, BrickMechanics::kEmMaxSpeed );
+
+    EXPECT_FLOAT_EQ( clampCanonicalBaseSpeed( 300.0f, cfg.minSpeed ), 300.0f );
+    EXPECT_FLOAT_EQ( clampCanonicalBaseSpeed( 537.5f, cfg.minSpeed ), 520.0f );
+    EXPECT_FLOAT_EQ( clampCanonicalBaseSpeed( 1200.0f, cfg.minSpeed ), 520.0f );
+    EXPECT_FLOAT_EQ( clampCanonicalBaseSpeed( 10.0f, cfg.minSpeed ), cfg.minSpeed );
+    EXPECT_FLOAT_EQ( clampCanonicalBaseSpeed( std::numeric_limits<float>::quiet_NaN(), cfg.minSpeed ), cfg.minSpeed );
+    EXPECT_FLOAT_EQ( clampCanonicalBaseSpeed( std::numeric_limits<float>::infinity(), cfg.minSpeed ), cfg.minSpeed );
+
+    // Brick-hit steps and PURPLE EM surges (the leak path that reached 537.5 px/s) never pass 520.
+    float base = 500.0f;
+    for ( int hit = 0; hit < 40; ++hit )
+    {
+        base = clampCanonicalBaseSpeed( base + cfg.speedStepOnBrick * 3.0f, cfg.minSpeed );
+        base = BrickMechanics::applyEmBoost( base, cfg.minSpeed, kCanonicalMaxSpeed );
+        base = clampCanonicalBaseSpeed( base, cfg.minSpeed );
+        EXPECT_LE( base, 520.0f );
+    }
+    EXPECT_FLOAT_EQ( base, 520.0f );
+
+    // Skill Shot burst on the canonical speed: x1.12, capped at 520.
+    EXPECT_NEAR( clampCanonicalBaseSpeed( 300.0f * cfg.skillShotSpeedMultiplier, cfg.minSpeed ), 336.0f, 1e-3f );
+    EXPECT_FLOAT_EQ( clampCanonicalBaseSpeed( 500.0f * cfg.skillShotSpeedMultiplier, cfg.minSpeed ), 520.0f );
+
+    // LimiterOff stays the only path above 520, inside effectiveBallSpeed() (cap 580).
+    EXPECT_NEAR( effectiveBallSpeed( 520.0f, true, 1.0f, cfg.minSpeed, cfg.maxSpeed, AiProtocols::kLimiterMaxSpeed,
+                                     bioDampFloorSpeed( 520.0f ) ),
+                 AiProtocols::kLimiterMaxSpeed, 1e-3f );
+    EXPECT_FLOAT_EQ( effectiveBallSpeed( 520.0f, false, 1.0f, cfg.minSpeed, cfg.maxSpeed, AiProtocols::kLimiterMaxSpeed,
+                                         bioDampFloorSpeed( 520.0f ) ),
+                     520.0f );
+}
+
+TEST_F( BallPhysicsTest, BioDampFloor_225OrNinetyPercentOfBase )
+{
+    EXPECT_FLOAT_EQ( bioDampFloorSpeed( 245.0f ), 225.0f );
+    EXPECT_FLOAT_EQ( bioDampFloorSpeed( 250.0f ), 225.0f );
+    EXPECT_FLOAT_EQ( bioDampFloorSpeed( 300.0f ), 270.0f );
+    EXPECT_FLOAT_EQ( bioDampFloorSpeed( 520.0f ), 468.0f );
+    EXPECT_FLOAT_EQ( bioDampFloorSpeed( std::numeric_limits<float>::quiet_NaN() ), 225.0f );
+    EXPECT_FLOAT_EQ( bioDampFloorSpeed( -5.0f ), 225.0f );
+
+    // The strongest Bio-AI damping (0.78) never takes more than 10% off an earned speed, and a
+    // 245 px/s serve never drops below 225 px/s.
+    const float minS = cfg.minSpeed;
+    const float maxS = cfg.maxSpeed;
+    for ( const float base : { 245.0f, 300.0f, 400.0f, 520.0f } )
+    {
+        const float eff = effectiveBallSpeed( base, false, kBioSpeedScaleMin, minS, maxS, 580.0f, bioDampFloorSpeed( base ) );
+        EXPECT_GE( eff, ( std::min )( base, ( std::max )( 225.0f, 0.9f * base ) ) - 1e-3f ) << "base " << base;
+        EXPECT_LE( eff, base );
+    }
+    EXPECT_FLOAT_EQ( effectiveBallSpeed( 245.0f, false, 0.78f, minS, maxS, 580.0f, bioDampFloorSpeed( 245.0f ) ), 225.0f );
+    EXPECT_FLOAT_EQ( effectiveBallSpeed( 400.0f, false, 0.78f, minS, maxS, 580.0f, bioDampFloorSpeed( 400.0f ) ), 360.0f );
+    // Upward scales are untouched by the floor.
+    EXPECT_NEAR( effectiveBallSpeed( 300.0f, false, 1.12f, minS, maxS, 580.0f, bioDampFloorSpeed( 300.0f ) ), 336.0f, 1e-3f );
+}
+
+TEST_F( BallPhysicsTest, DryBounceBoost_ContactOnlyFromThirdBounceAndCapped )
+{
+    EXPECT_EQ( kDryBounceBoostMinStreak, 3u );
+    EXPECT_FLOAT_EQ( kDryBounceBoostPx, 10.0f );
+
+    // Bounces 1 and 2: no change; from the 3rd dry bounce each contact adds +10 px/s.
+    EXPECT_FLOAT_EQ( dryBounceBoostedBaseSpeed( 245.0f, 0u, cfg.minSpeed ), 245.0f );
+    EXPECT_FLOAT_EQ( dryBounceBoostedBaseSpeed( 245.0f, 1u, cfg.minSpeed ), 245.0f );
+    EXPECT_FLOAT_EQ( dryBounceBoostedBaseSpeed( 245.0f, 2u, cfg.minSpeed ), 245.0f );
+    EXPECT_FLOAT_EQ( dryBounceBoostedBaseSpeed( 245.0f, 3u, cfg.minSpeed ), 255.0f );
+    EXPECT_FLOAT_EQ( dryBounceBoostedBaseSpeed( 245.0f, 9u, cfg.minSpeed ), 255.0f );
+
+    // A long stall converges on the canonical ceiling and never passes it.
+    float base = 245.0f;
+    for ( unsigned int bounce = 1u; bounce <= 60u; ++bounce )
+    {
+        base = dryBounceBoostedBaseSpeed( base, bounce, cfg.minSpeed );
+        EXPECT_LE( base, kCanonicalMaxSpeed );
+    }
+    EXPECT_FLOAT_EQ( base, kCanonicalMaxSpeed );
+    EXPECT_FLOAT_EQ( dryBounceBoostedBaseSpeed( 515.0f, 4u, cfg.minSpeed ), 520.0f );
+    EXPECT_FLOAT_EQ( dryBounceBoostedBaseSpeed( std::numeric_limits<float>::quiet_NaN(), 4u, cfg.minSpeed ),
+                     cfg.minSpeed + kDryBounceBoostPx );
+
+    // Contact-only: between two paddle contacts the free flight keeps its exact speed (no mid-air change).
+    std::vector<BrickItem> noBricks;
+    BallState ball { { 400.0f, 300.0f }, 8.0f, Vec2 { 0.6f, 0.8f } * 255.0f };
+    const Aabb farPaddle { 0.0f, -500.0f, 10.0f, 10.0f };
+    for ( int i = 0; i < 240; ++i )
+    {
+        const StepEvents ev = stepBall( ball, farPaddle, noBricks, 1.0f / 120.0f, cfg );
+        EXPECT_FALSE( ev.hitPaddle );
+        EXPECT_NEAR( length( ball.vel ), 255.0f, 1e-2f );
+    }
+}
+
+TEST_F( BallPhysicsTest, DryBounceCapsule_FifthBounceOncePerStreak )
+{
+    using AiProtocols::kMaxActiveCapsules;
+    using AiProtocols::kMaxBalls;
+    EXPECT_EQ( kDryBounceCapsuleStreak, 5u );
+
+    // Bounces 1..4: nothing; the 5th drops one capsule.
+    for ( unsigned int b = 0u; b < 5u; ++b )
+        EXPECT_FALSE( shouldDropDryBounceCapsule( b, false, 0u, kMaxActiveCapsules ) ) << b;
+    EXPECT_TRUE( shouldDropDryBounceCapsule( 5u, false, 0u, kMaxActiveCapsules ) );
+
+    // Once per dry streak: the 6th, 7th ... bounce of the same streak never drop another one.
+    EXPECT_FALSE( shouldDropDryBounceCapsule( 6u, true, 1u, kMaxActiveCapsules ) );
+    EXPECT_FALSE( shouldDropDryBounceCapsule( 12u, true, 0u, kMaxActiveCapsules ) );
+
+    // Every capsule slot taken at the 5th bounce: it drops on the next bounce once a slot frees.
+    EXPECT_FALSE( shouldDropDryBounceCapsule( 5u, false, kMaxActiveCapsules, kMaxActiveCapsules ) );
+    EXPECT_TRUE( shouldDropDryBounceCapsule( 6u, false, kMaxActiveCapsules - 1u, kMaxActiveCapsules ) );
+
+    // Kind: Split while another orb fits, otherwise Overheat / Pierce.
+    EXPECT_TRUE( dryBounceCapsulePrefersSplit( 1u, kMaxBalls ) );
+    EXPECT_TRUE( dryBounceCapsulePrefersSplit( kMaxBalls - 1u, kMaxBalls ) );
+    EXPECT_FALSE( dryBounceCapsulePrefersSplit( kMaxBalls, kMaxBalls ) );
+
+    // Drop point: upper-centre arena, well above the paddle.
+    EXPECT_GT( kDryBounceCapsuleDropHeightRatio, 0.5f );
+    EXPECT_LT( kDryBounceCapsuleDropHeightRatio, 1.0f );
 }
