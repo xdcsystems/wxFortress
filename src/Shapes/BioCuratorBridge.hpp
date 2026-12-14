@@ -89,6 +89,23 @@ namespace BioCurator
         uint8_t flags { 0 };              // CuratorFlagBit
     };
 
+    // Bio-AI Level Architect genome: seven normalized [0..1] axes read out of the Curator state on
+    // the worker thread (EMA-smoothed), plus a signature of the learned brain state. Neutral
+    // (all 0.5, signature 0) while the Curator is inactive or the build has no BioCore.
+    struct LevelGenome
+    {
+        float density { 0.5f };         // [0..1] overall brick fill & wall thickness
+        float armorRatio { 0.5f };      // [0..1] BLUE armor weight & narrow corridors
+        float redClusterRatio { 0.5f }; // [0..1] RED 3x3 chain-blast cluster density
+        float purpleRatio { 0.5f };     // [0..1] PURPLE +10% speed-lane share
+        float yellowRatio { 0.5f };     // [0..1] YELLOW capsule/score economy share
+        float tunnelOpenness { 0.5f };  // [0..1] width & count of ceiling breach channels
+        float archetypeBias { 0.5f };   // [0..1] fortress silhouette selector (NE / synchrony)
+        uint64_t neuralSignature { 0 }; // deterministic mix of activeSynapses & quantized EMA genome
+    };
+
+    static_assert( std::is_trivially_copyable_v<LevelGenome>, "LevelGenome must be trivially copyable" );
+
     // Bio-AI Flow-State ball speed scale bounds (invisible, contact-only DDA in ShapesManager).
     inline constexpr float kBallSpeedScaleMin = 0.78f;
     inline constexpr float kBallSpeedScaleMax = 1.12f;
@@ -107,6 +124,7 @@ namespace BioCurator
         uint32_t activeSynapses { 0 };
         uint64_t tickCount { 0 };
         float ballSpeedScale { kBallSpeedScaleNeutral }; // [kBallSpeedScaleMin, kBallSpeedScaleMax]
+        LevelGenome levelGenome {};                      // neutral unless active
     };
 
     static_assert( std::is_trivially_copyable_v<InputSnapshot>, "InputSnapshot must be trivially copyable" );

@@ -896,3 +896,87 @@ TEST(BioCuratorBridge, BareFileName_SavesAndReloadsInCurrentDir) {
     }
     std::filesystem::remove_all(dir, ec);
 }
+
+// ------------------------------------------------------------------------------------------------
+// Bio-AI Level Architect genome: finite, inside [0, 1], signed by the learned state, and shaped by
+// experience (a skilled, rewarded player escalates; a breached, punished one opens the fortress).
+// ------------------------------------------------------------------------------------------------
+namespace {
+
+InputSnapshot skilledInput() {
+    InputSnapshot in{};
+    in.brickBreakRate = 9.0;
+    in.resonanceNorm = 0.9;
+    in.dryBouncePressure = 0.0;
+    in.breachImpulse = 0.0;
+    in.skillShotImpulse = 1.0;
+    in.recordGapNorm = 0.05;
+    in.stageIndex = 2;
+    return in;
+}
+
+InputSnapshot strugglingInput() {
+    InputSnapshot in{};
+    in.brickBreakRate = 0.3;
+    in.resonanceNorm = 0.0;
+    in.dryBouncePressure = 0.9;
+    in.breachImpulse = 1.0;
+    in.skillShotImpulse = 0.0;
+    in.recordGapNorm = 0.9;
+    in.stageIndex = 2;
+    return in;
+}
+
+LevelGenome trainedGenome(const InputSnapshot& base, uint8_t flags) {
+    BioCuratorBridge b;
+    BridgeConfig cfg{};
+    EXPECT_TRUE(b.openForTest(cfg));
+    CuratorAdvice a{};
+    for (int t = 0; t < 40; ++t) {
+        InputSnapshot in = base;
+        in.flags = flags;
+        a = b.stepForTest(in, 20.0);
+        EXPECT_TRUE(a.active);
+    }
+    EXPECT_TRUE(b.consolidateForTest(false));
+    for (int t = 0; t < 2; ++t) a = b.stepForTest(base, 20.0);
+    EXPECT_TRUE(a.active);
+    b.stop();
+    return a.levelGenome;
+}
+
+void expectGenomeInRange(const LevelGenome& g) {
+    const float axes[] = {g.density, g.armorRatio, g.redClusterRatio, g.purpleRatio,
+                          g.yellowRatio, g.tunnelOpenness, g.archetypeBias};
+    for (const float v : axes) {
+        EXPECT_TRUE(std::isfinite(v));
+        EXPECT_GE(v, 0.0f);
+        EXPECT_LE(v, 1.0f);
+    }
+    EXPECT_NE(g.neuralSignature, 0u);
+}
+
+}  // namespace
+
+TEST(BioCuratorBridge, LevelGenome_FiniteAndAdaptsToExperience) {
+    const LevelGenome neutral{};
+    EXPECT_EQ(neutral.neuralSignature, 0u);
+    EXPECT_FLOAT_EQ(neutral.density, 0.5f);
+    EXPECT_FLOAT_EQ(CuratorAdvice{}.levelGenome.tunnelOpenness, 0.5f);
+
+    const LevelGenome skilled = trainedGenome(skilledInput(), CURATOR_FLAG_REWARD);
+    const LevelGenome struggling = trainedGenome(strugglingInput(), CURATOR_FLAG_PUNISH | CURATOR_FLAG_LIFE_LOST);
+    expectGenomeInRange(skilled);
+    expectGenomeInRange(struggling);
+
+    EXPECT_GT(skilled.armorRatio, struggling.armorRatio);
+    EXPECT_GT(skilled.density, struggling.density);
+    EXPECT_GT(struggling.tunnelOpenness, skilled.tunnelOpenness);
+    EXPECT_GT(struggling.yellowRatio, skilled.yellowRatio);
+    EXPECT_NE(skilled.neuralSignature, struggling.neuralSignature);
+
+    // Deterministic: the same experience gives the same genome and signature.
+    const LevelGenome again = trainedGenome(skilledInput(), CURATOR_FLAG_REWARD);
+    EXPECT_EQ(again.neuralSignature, skilled.neuralSignature);
+    EXPECT_FLOAT_EQ(again.armorRatio, skilled.armorRatio);
+}

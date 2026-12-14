@@ -303,6 +303,12 @@ void RenderWindow::loadLevel( unsigned short level )
 {
     try
     {
+        // Latest Curator state for the Bio-AI Level Architect (watchdog tier and level genome).
+        if ( m_bioCurator.isRunning() )
+        {
+            m_curatorAdvice = m_bioCurator.pollAdvice();
+            m_shapesManager->setCuratorAdvice( m_curatorAdvice );
+        }
         m_shapesManager->loadLevel( level, m_stage );
         if ( m_curatorRoundRewardPending )
             m_bioCurator.raiseFlags( BioCurator::CURATOR_FLAG_REWARD );

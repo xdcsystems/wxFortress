@@ -36,7 +36,11 @@ Bricks::Bricks()
 void Bricks::loadLevel( unsigned short level, unsigned short stage )
 {
     const auto bricks = Tools::Instance().loadLevel( "resources/levels.txt", level );
+    loadGrid( bricks, stage );
+}
 
+void Bricks::loadGrid( const std::vector<std::vector<int>>& bricks, unsigned short stage )
+{
     if ( bricks.empty() )
         return;
 
@@ -56,7 +60,9 @@ void Bricks::loadLevel( unsigned short level, unsigned short stage )
     {
         for ( size_t col = 0; col < bricks[ row ].size(); ++col )
         {
-            const auto type = static_cast<BrickType>( bricks[ row ][ col ] );
+            const int code = bricks[ row ][ col ];
+            const bool known = code >= static_cast<int>( BrickType::NONE ) && code <= static_cast<int>( BrickType::HALF );
+            const auto type = known ? static_cast<BrickType>( code ) : BrickType::NONE;
             currentPos.y = Brick::SizeOf( type ).y * static_cast<float>( row + startRow );
             m_bricks.emplace_back( std::make_shared<Brick>( currentPos, type, stage ) );
             currentPos.x += Brick::SizeOf( type ).x;

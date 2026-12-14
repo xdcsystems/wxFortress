@@ -52,6 +52,45 @@ namespace BioCurator
         constexpr uint8_t kCmdSaveAfter = 0x02u;
         constexpr int kFloorLevel = kBioLevelCount - 1;
         constexpr double kEmaAlpha = 0.25;
+        // Level genome EMA per Curator tick: single-tick spike jitter never swings a fortress.
+        constexpr double kGenomeEmaAlpha = 0.20;
+        constexpr uint32_t kNeuronSkillShot = 10u; // M3 Tactical N10 Cortex_SkillShot
+        constexpr uint32_t kNeuronRedTarget = 11u; // M3 Tactical N11 Cortex_RedTarget
+        constexpr uint32_t kNeuronDefense = 12u;   // M3 Tactical N12 Cortex_Defense
+        constexpr double kTacticalShareGain = 6.0; // drive slope per unit of activity share
+
+        // NaN / Inf -> neutral 0.5, otherwise clamped to [0, 1].
+        float clamp01( double v ) noexcept
+        {
+            if ( !std::isfinite( v ) )
+                return 0.5f;
+            return static_cast<float>( std::clamp( v, 0.0, 1.0 ) );
+        }
+
+        double finiteOrZero( double v ) noexcept
+        {
+            return std::isfinite( v ) ? v : 0.0;
+        }
+
+        uint64_t splitMix64( uint64_t x ) noexcept
+        {
+            x += 0x9E3779B97F4A7C15ull;
+            x = ( x ^ ( x >> 30 ) ) * 0xBF58476D1CE4E5B9ull;
+            x = ( x ^ ( x >> 27 ) ) * 0x94D049BB133111EBull;
+            return x ^ ( x >> 31 );
+        }
+
+        uint64_t quantizeAxis( float v ) noexcept
+        {
+            const float c = std::isfinite( v ) ? std::clamp( v, 0.0f, 1.0f ) : 0.5f;
+            return static_cast<uint64_t>( std::lround( static_cast<double>( c ) * 1000.0 ) );
+        }
+
+        float blendAxis( float ema, float raw ) noexcept
+        {
+            return static_cast<float>( ( 1.0 - kGenomeEmaAlpha ) * static_cast<double>( ema ) +
+                                       kGenomeEmaAlpha * static_cast<double>( raw ) );
+        }
 
         // Wait-free single-producer / single-consumer triple buffer. The producer always owns one
         // slot, the consumer owns another, and the third ("middle") is exchanged atomically, so
@@ -283,6 +322,8 @@ namespace BioCurator
         double injectedFault { 0.0 };
         float struggleRelief { 0.0f };                       // life-lost latch (speed control)
         float smoothedSpeedScale { kBallSpeedScaleNeutral }; // EMA of the target speed scale
+        LevelGenome emaGenome {};                            // EMA of the raw level genome
+        bool emaInitialized { false };
         std::atomic<float> obsStruggleRelief { 0.0f };
 
         // ---- Lifecycle -----------------------------------------------------------------------
@@ -338,9 +379,99 @@ namespace BioCurator
             obsStruggleRelief.store( 0.0f, std::memory_order_release );
         }
 
+        void resetLevelGenome() noexcept
+        {
+            emaGenome = LevelGenome {};
+            emaInitialized = false;
+        }
+
+        // Transcription / activity of one M3 Tactical neuron: pCreb * 2.5 + last-tick spikes * 0.08.
+        double tacticalActivity( uint32_t neuron ) const noexcept
+        {
+            const double creb = ( std::max )( 0.0, finiteOrZero( brain->pCreb( neuron ) ) );
+            const double spikes = static_cast<double>( brain->lastTickSpikes( neuron ) );
+            return creb * 2.5 + spikes * 0.08;
+        }
+
+        // Tactical drives in [0, 1] from the SkillShot / RedTarget / Defense activity shares (0.5 =
+        // even share). pCreb integrates every active neuron over the whole session, so its
+        // absolute level mostly measures time played; the share tells which tactic dominates.
+        void tacticalDrives( double& skillDrive, double& redDrive, double& defDrive ) const noexcept
+        {
+            const double skill = tacticalActivity( kNeuronSkillShot );
+            const double red = tacticalActivity( kNeuronRedTarget );
+            const double def = tacticalActivity( kNeuronDefense );
+            const double sum = skill + red + def;
+            if ( !std::isfinite( sum ) || sum <= 1e-12 )
+            {
+                skillDrive = redDrive = defDrive = 0.5;
+                return;
+            }
+            const auto drive = [ sum ]( double v ) {
+                return std::clamp( 0.5 + kTacticalShareGain * ( v / sum - 1.0 / 3.0 ), 0.0, 1.0 );
+            };
+            skillDrive = drive( skill );
+            redDrive = drive( red );
+            defDrive = drive( def );
+        }
+
+        // Level genome readout of one completed tick (worker only, read-only brain getters).
+        LevelGenome updateLevelGenome( const BioCore::CuratorStepResult& res ) noexcept
+        {
+            const double pressure01 = 0.5 * ( std::clamp( finiteOrZero( res.stage_pressure_bias ), -1.0, 1.0 ) + 1.0 );
+            const double da = std::clamp( finiteOrZero( res.da_level ), 0.0, 1.0 );
+            const double ser = std::clamp( finiteOrZero( res.serotonin_level ), 0.0, 1.0 );
+            const double ecb = std::clamp( finiteOrZero( res.ecb_level ), 0.0, 1.0 );
+            const double ne = std::clamp( finiteOrZero( res.ne_level ), 0.0, 1.0 );
+            const double sync = std::clamp( finiteOrZero( res.synchrony_index ), 0.0, 1.0 );
+            double skillDrive = 0.5;
+            double redDrive = 0.5;
+            double defDrive = 0.5;
+            tacticalDrives( skillDrive, redDrive, defDrive );
+            const double escalate = ( res.protocol_vote == BioCore::ProtocolVote::Escalate ) ? 1.0 : 0.25;
+
+            LevelGenome raw {};
+            raw.density = clamp01( 0.55 * pressure01 + 0.25 * da + 0.20 * ( 1.0 - defDrive ) );
+            raw.armorRatio = clamp01( 0.45 * pressure01 + 0.35 * skillDrive + 0.20 * da );
+            raw.redClusterRatio = clamp01( 0.50 * redDrive + 0.30 * da + 0.20 * ( 1.0 - ser ) );
+            raw.purpleRatio = clamp01( 0.45 * pressure01 + 0.35 * ne + 0.20 * escalate );
+            raw.yellowRatio = clamp01( 0.40 * defDrive + 0.30 * ser + 0.30 * ecb );
+            raw.tunnelOpenness = clamp01( 0.45 * ( 1.0 - pressure01 ) + 0.30 * defDrive + 0.25 * ser );
+            raw.archetypeBias = clamp01( 0.60 * ne + 0.40 * sync );
+
+            if ( !emaInitialized )
+            {
+                emaGenome = raw;
+                emaInitialized = true;
+            }
+            else
+            {
+                emaGenome.density = blendAxis( emaGenome.density, raw.density );
+                emaGenome.armorRatio = blendAxis( emaGenome.armorRatio, raw.armorRatio );
+                emaGenome.redClusterRatio = blendAxis( emaGenome.redClusterRatio, raw.redClusterRatio );
+                emaGenome.purpleRatio = blendAxis( emaGenome.purpleRatio, raw.purpleRatio );
+                emaGenome.yellowRatio = blendAxis( emaGenome.yellowRatio, raw.yellowRatio );
+                emaGenome.tunnelOpenness = blendAxis( emaGenome.tunnelOpenness, raw.tunnelOpenness );
+                emaGenome.archetypeBias = blendAxis( emaGenome.archetypeBias, raw.archetypeBias );
+            }
+
+            // Signature of the learned state (synapse count + quantized genome), never of the
+            // tick counter, so identical brains give identical fortresses whatever the timing.
+            uint64_t h = splitMix64( static_cast<uint64_t>( brain->activeSynapses() ) );
+            const float axes[] = {
+                emaGenome.density, emaGenome.armorRatio, emaGenome.redClusterRatio, emaGenome.purpleRatio,
+                emaGenome.yellowRatio, emaGenome.tunnelOpenness, emaGenome.archetypeBias,
+            };
+            for ( const float v : axes )
+                h = splitMix64( h ^ quantizeAxis( v ) );
+            emaGenome.neuralSignature = ( h != 0u ) ? h : 1ull;
+            return emaGenome;
+        }
+
         void openBrain()
         {
             resetSpeedControl();
+            resetLevelGenome();
             brain = std::make_unique<BioCore::BioCuratorBrain>( cfg.seed );
             loadBrain();
             updateObservation();
@@ -371,6 +502,7 @@ namespace BioCurator
             }
             watchdog.finishCooldown();
             resetSpeedControl();
+            resetLevelGenome();
             updateObservation();
         }
 
@@ -463,6 +595,7 @@ namespace BioCurator
                 struggleRelief );
             smoothedSpeedScale = smoothBallSpeedScale( smoothedSpeedScale, rawTarget, bioMs );
             a.ballSpeedScale = smoothedSpeedScale;
+            a.levelGenome = updateLevelGenome( res );
             adviceBuf.publish( a );
             updateObservation();
             return a;

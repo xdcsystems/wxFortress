@@ -30,7 +30,12 @@ namespace Shapes
             Bricks();
             ~Bricks() = default;
 
+            // Classic handcrafted level from resources/levels.txt (throws stage_complete_exception
+            // past the last level of the stage).
             void loadLevel( unsigned short level = 1, unsigned short stage = 0 );
+            // Builds the bricks from a grid (row 0 = bottom row). An empty grid keeps the current
+            // bricks; a code outside 0..8 becomes an empty cell.
+            void loadGrid( const std::vector<std::vector<int>>& grid, unsigned short stage = 0 );
             void updateVisuals( float dtSec ) noexcept;
             void checkContact( const std::function<bool( brickPtr )>& checkIntersects ) const;
             const std::vector<brickPtr>& items() const { return m_bricks; }

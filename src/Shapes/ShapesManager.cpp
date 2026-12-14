@@ -26,6 +26,7 @@
 #include "Bricks.h"
 #include "Board.h"
 #include "Explosions.h"
+#include "LevelArchitect.hpp"
 #include "ParticleGenerator.h"
 #include "Renderer/SpriteRenderer.h"
 #include "RobotTactics.hpp"
@@ -73,7 +74,11 @@ ShapesManager::ShapesManager( wxWindow* parent, const rendererPtr& spriteRendere
 
     // CLI flags are parsed once in App::OnInit() (any position: --no-biocore --robot works).
     if ( wxTheApp )
+    {
         m_isRobot = wxGetApp().isRobotRequested();
+        m_levelMode = wxGetApp().levelMode();
+        m_bioCoreEnabled = !wxGetApp().isBioCoreDisabled() && BioCurator::BioCuratorBridge::isAvailable();
+    }
 }
 
 // Bio-AI flow scale the advice asks for (exactly 1 while the Curator is inactive).
@@ -155,7 +160,41 @@ void ShapesManager::loadLevel( unsigned short level, unsigned short stage )
     m_currentBallSpeed = std::clamp( m_currentBallSpeed, stageFloor, stageProfile.levelStartMaxSpeed );
 
     // let's throw some bricks
-    m_bricks->loadLevel( level, stage );
+    constexpr unsigned short kLevelsPerStage = 5u;
+    if ( level == 0u || level > kLevelsPerStage )
+    {
+        // Past the last level: levels.txt throws stage_complete_exception exactly as before.
+        m_hasCachedBioGrid = false;
+        m_bricks->loadLevel( level, stage );
+        return;
+    }
+
+    // Kill switch: no BioCore (build or --no-biocore), --classic-levels, or a faulted watchdog
+    // always means the classic handcrafted map.
+    const bool watchdogFaulted = ( m_curatorAdvice.tier == BioCurator::WatchdogTier::Cooldown ||
+                                   m_curatorAdvice.tier == BioCurator::WatchdogTier::Disabled );
+    const bool bioAllowed = m_bioCoreEnabled && !watchdogFaulted;
+    const bool useBioArchitect = bioAllowed &&
+        ( m_levelMode == App::LevelMode::BioAlways ||
+          ( m_levelMode == App::LevelMode::AdaptiveStage2Plus && stage >= 1u && m_curatorAdvice.active ) );
+
+    if ( !useBioArchitect )
+    {
+        m_hasCachedBioGrid = false;
+        m_bricks->loadLevel( level, stage );
+        return;
+    }
+
+    // A retry of the same (level, stage) after a lost life replays the same fortress.
+    if ( !m_hasCachedBioGrid || m_cachedBioStage != stage || m_cachedBioLevel != level )
+    {
+        const BioCurator::LevelGenome genome = m_curatorAdvice.active ? m_curatorAdvice.levelGenome : BioCurator::LevelGenome {};
+        m_cachedBioGrid = LevelArchitect::generate( level, stage, genome ).grid;
+        m_cachedBioLevel = level;
+        m_cachedBioStage = stage;
+        m_hasCachedBioGrid = true;
+    }
+    m_bricks->loadGrid( m_cachedBioGrid, stage );
 }
 
 void ShapesManager::resetBallSpeed()
@@ -165,6 +204,8 @@ void ShapesManager::resetBallSpeed()
     m_curatorBreachImpulse = 0.0f;
     m_curatorSkillShotImpulse = 0.0f;
     m_curatorBrickRate = 0.0f;
+    // Game Over / full reset: the next fortress is generated afresh.
+    m_hasCachedBioGrid = false;
 }
 
 bool ShapesManager::toggleRobotMode() noexcept
