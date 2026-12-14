@@ -76,6 +76,12 @@ class RenderWindow final : public wxGLCanvas
         void onHostIconized( bool iconized );
         void onHostMoved();
 
+#if defined( __WXMSW__ ) && !defined( WXFORTRESS_TESTING )
+    protected:
+        // Hides the handle on WM_SETCURSOR while locked: no WXCURSOR_BLANK resource is required.
+        WXLRESULT MSWWindowProc( WXUINT message, WXWPARAM wParam, WXLPARAM lParam ) override;
+#endif
+
     private:
          // Event Handlers
         void onPaint( wxPaintEvent& );

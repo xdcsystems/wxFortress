@@ -521,6 +521,13 @@ void ShapesManager::stop()
     syncPreviousState();
 }
 
+Physics::Aabb ShapesManager::paddleBounds() const noexcept
+{
+    if ( m_paddleState.box.w <= 0.0f && m_board )
+        return m_board->bounds();
+    return m_paddleState.box;
+}
+
 void ShapesManager::setPaddleMouseX( float mouseX )
 {
     m_mouseTargetX = mouseX;
