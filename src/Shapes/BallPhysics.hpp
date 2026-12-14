@@ -507,8 +507,6 @@ namespace Shapes::Physics
             if ( bestKind == HitKind::None )
             {
                 ball.center = ball.center + disp;
-                curPaddleX += paddleStepX;
-                remTime = 0.0f;
                 break;
             }
 

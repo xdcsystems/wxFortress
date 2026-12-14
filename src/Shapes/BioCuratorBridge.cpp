@@ -286,11 +286,12 @@ namespace BioCurator
     {
         using Clock = std::chrono::steady_clock;
 
-        BridgeConfig cfg {};
-
         // ---- Shared (lock-free) --------------------------------------------------------------
         TripleBuffer<InputSnapshot> inputBuf {};
         TripleBuffer<CuratorAdvice> adviceBuf {};
+
+        BridgeConfig cfg {};
+
         std::atomic<uint8_t> pendingFlags { 0 };
         std::atomic<uint8_t> pendingCmd { 0 };
 
@@ -313,23 +314,23 @@ namespace BioCurator
         std::unique_ptr<BioCore::BioCuratorBrain> brain;
         Watchdog watchdog {};
         InputSnapshot lastInput {};
-        Clock::time_point lastDrainAt {};
-        bool drainedOnce { false };
+        Clock::time_point lastDrainAt;
         uint64_t ticksRan { 0u };
-        bool numericalFault { false };
         double cooldownElapsedMs { 0.0 };
-        Clock::time_point cooldownStart {};
+        Clock::time_point cooldownStart;
         double injectedFault { 0.0 };
         float struggleRelief { 0.0f };                       // life-lost latch (speed control)
         float smoothedSpeedScale { kBallSpeedScaleNeutral }; // EMA of the target speed scale
         LevelGenome emaGenome {};                            // EMA of the raw level genome
-        bool emaInitialized { false };
         std::atomic<float> obsStruggleRelief { 0.0f };
+        bool drainedOnce { false };
+        bool numericalFault { false };
+        bool emaInitialized { false };
 
         // ---- Lifecycle -----------------------------------------------------------------------
+        bool stopRequested { false };
         std::mutex mtx;
         std::condition_variable cv;
-        bool stopRequested { false };
         std::thread worker;
 
         void updateObservation() noexcept
@@ -637,7 +638,7 @@ namespace BioCurator
             }
             catch ( const std::exception& )
             {
-                // Out of memory while encoding: the previous file on disk stays valid.
+                // Intentionally empty: out of memory while encoding, the previous file on disk stays valid.
             }
         }
 
@@ -778,7 +779,7 @@ namespace BioCurator
             }
             catch ( const std::exception& )
             {
-                // join() only throws for a non-joinable thread, excluded above.
+                // Intentionally empty: join() only throws for a non-joinable thread, excluded above.
             }
         }
         else if ( im.testMode )

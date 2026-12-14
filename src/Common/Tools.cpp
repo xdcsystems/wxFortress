@@ -37,7 +37,7 @@ void CheckOpenGLError( const char *stmt, const char *fname, int line )
             case GL_INVALID_FRAMEBUFFER_OPERATION: error = "INVALID_FRAMEBUFFER_OPERATION"; break;
             default: break;
         }
-        wxLogMessage( "[OpenGL ERROR : %s in file %s line ( %d ) - for %s", error, fname, line, stmt );
+        wxLogMessage( "[OpenGL ERROR : %s in file %s line ( %d ) - for %s", wxString( error ), wxString( fname ), line, wxString( stmt ) );
     }
 }
 
@@ -97,7 +97,7 @@ std::vector<uint8_t> Tools::loadResourceBytes( const std::string& name ) const
 
     std::vector<uint8_t> data;
     const wxFileOffset entrySize = it->second->GetSize();
-    if ( entrySize != wxInvalidOffset && entrySize > 0 )
+    if ( entrySize > 0 ) // also excludes wxInvalidOffset (-1)
     {
         data.reserve( static_cast<size_t>( entrySize ) );
     }
@@ -125,7 +125,9 @@ std::shared_ptr<wxBitmap> Tools::loadBitmap( const std::string &name ) const
 {
     const auto bytes = loadResourceBytes( name );
     wxMemoryInputStream memStream( bytes.data(), bytes.size() );
-    auto bitmap = std::make_shared<wxBitmap>( wxImage { memStream, wxBITMAP_TYPE_PNG } );
+    wxImage image;
+    image.LoadFile( memStream, wxBITMAP_TYPE_PNG );
+    auto bitmap = std::make_shared<wxBitmap>( image );
     if ( !bitmap || !bitmap->IsOk() )
     {
         throw std::runtime_error( "Error loading resource: " + name );

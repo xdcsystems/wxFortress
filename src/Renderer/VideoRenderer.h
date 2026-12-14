@@ -32,7 +32,7 @@ class VideoRenderer : private NonCopyable
         int viewHeight() const { return m_viewHeight; }
 
     private:
-        enum class FrameFormat
+        enum class FrameFormat : std::uint8_t
         {
             None,
             YUV420P,

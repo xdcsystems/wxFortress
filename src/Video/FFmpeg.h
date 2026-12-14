@@ -10,6 +10,7 @@ extern "C"
     #include <libavcodec/avcodec.h>
 }
 
+#include <cstdint>
 #include <memory>
 #include <type_traits>
 
@@ -18,7 +19,7 @@ extern "C"
 constexpr auto AVNoPtsValue = AV_NOPTS_VALUE;
 constexpr auto AVErrorEOF = AVERROR_EOF;
 
-enum class SyncMaster
+enum class SyncMaster : std::uint8_t
 {
     Audio,
     Video,
@@ -63,7 +64,7 @@ struct CustomAvioDeleter
     {
         if ( !ptr )
             return;
-        av_freep( &ptr->buffer );
+        av_freep( reinterpret_cast<void*>( &ptr->buffer ) );
         avio_context_free( &ptr );
     }
 };

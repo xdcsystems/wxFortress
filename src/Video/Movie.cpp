@@ -395,7 +395,8 @@ int Movie::streamComponentOpen( unsigned int streamIndex )
     }
 
     // Init the decoders
-    if ( ( ret = avcodec_open2( avctx.get(), decoder, nullptr ) ) < 0 )
+    ret = avcodec_open2( avctx.get(), decoder, nullptr );
+    if ( ret < 0 )
     {
         std::cerr << "Failed to open "
             << av_get_media_type_string( codecpar->codec_type )

@@ -27,6 +27,6 @@ class CountDown : private NonCopyable
     private:
         texture2DPtr m_countdownSprite;
         std::map<unsigned char, glm::vec4> m_uvRects;
-        constexpr inline static glm::vec2 s_countdownSize { 250.f, 250.f };
+        static constexpr glm::vec2 s_countdownSize { 250.f, 250.f };
         glm::vec2 m_countDownPosition { .0f, .0f };
 };

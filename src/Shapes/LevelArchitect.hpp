@@ -815,6 +815,7 @@ namespace LevelArchitect
                 if ( purpleInRow * 2u > liveInRow )
                 {
                     std::vector<Cell> order;
+                    order.reserve( g[ r ].size() );
                     for ( std::size_t i = 0; i < g[ r ].size(); ++i )
                         order.push_back( { static_cast<uint32_t>( r ), static_cast<uint32_t>( i ) } );
                     convertCells( g, order, []( const Cell&, int code ) { return code == kCodePurple; }, symmetricFiller( g ),

@@ -34,7 +34,7 @@ void Audio::cleanup()
     }
     if ( m_samples )
     {
-        av_freep( &m_samples );
+        av_freep( reinterpret_cast<void*>( &m_samples ) );
         m_samples = nullptr;
     }
 }
@@ -84,7 +84,7 @@ int Audio::start()
     }
 
     void *samples { nullptr };
-    size_t bufferLen { 0 };
+    size_t chunkBytes { 0 };
 
     m_samples = nullptr;
     m_samplesMax = 0;
@@ -127,10 +127,10 @@ int Audio::start()
         goto finish;
     }
 
-    bufferLen = static_cast< size_t >( duration_cast<seconds>( m_codecCtx->sample_rate * AudioBufferTime ).count() * m_frameSize );
-    if ( bufferLen == 0 )
+    chunkBytes = static_cast< size_t >( duration_cast<seconds>( m_codecCtx->sample_rate * AudioBufferTime ).count() * m_frameSize );
+    if ( chunkBytes == 0 )
         goto finish;
-    samples = av_malloc( bufferLen );
+    samples = av_malloc( chunkBytes );
     if ( !samples )
         goto finish;
 
@@ -166,14 +166,14 @@ int Audio::start()
         while ( queued < static_cast<ALint>( m_buffers.size() ) &&
                 !m_movie.m_quit.load( std::memory_order_acquire ) )
         {
-            if ( !readAudio( static_cast<uint8_t *>( samples ), bufferLen ) )
+            if ( !readAudio( static_cast<uint8_t *>( samples ), chunkBytes ) )
                 break;
 
             srclck.lock();
             m_publishedPts = m_currentPts;
             ALuint bufid = m_buffers[m_bufferIdx];
             m_bufferIdx = ( m_bufferIdx + 1 ) % m_buffers.size();
-            alBufferData( bufid, m_format, samples, bufferLen, m_codecCtx->sample_rate );
+            alBufferData( bufid, m_format, samples, chunkBytes, m_codecCtx->sample_rate );
             alSourceQueueBuffers( m_source, 1, &bufid );
             ++queued;
             srclck.unlock();
@@ -223,7 +223,7 @@ finish:
         m_movie.m_sync.store( SyncMaster::Video, std::memory_order_release );
     }
     m_packets.abort();
-    av_freep( &samples );
+    av_freep( reinterpret_cast<void*>( &samples ) );
     cleanup();
 
     return 0;
@@ -262,7 +262,7 @@ int Audio::decodeFrame()
         }
         if ( m_decodedFrame->nb_samples > m_samplesMax )
         {
-            av_freep( &m_samples );
+            av_freep( reinterpret_cast<void*>( &m_samples ) );
             m_samplesMax = 0;
             if ( av_samples_alloc( &m_samples, nullptr, dstChannels, m_decodedFrame->nb_samples, m_dstSampleFmt, 0 ) < 0 )
             {

@@ -357,8 +357,8 @@ namespace RobotTactics
         // needs no division). A near-zero component marks that axis as parallel.
         struct RaySlab
         {
-            Vec2 o {};
-            Vec2 inv {};
+            Vec2 o;
+            Vec2 inv;
             bool flatX { false };
             bool flatY { false };
         };
@@ -921,8 +921,8 @@ namespace RobotTactics
 
         const bool descending = ( ball.vel.y < -kRayEps );
         float timeToLand = 0.0f;
-        float returnAnchorX = curCenterX;
-        float nominalX = curCenterX;
+        float returnAnchorX = 0.0f; // assigned on both branches below
+        float nominalX = 0.0f;      // assigned on both branches below
         float landX = ball.center.x;
 
         if ( descending )

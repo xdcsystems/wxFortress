@@ -21,7 +21,6 @@ class Texture2D : private NonCopyable
         // binds the texture as the current active GL_TEXTURE_2D texture object
         void bind() const;
 
-    public:
         // holds the ID of the texture object, used for all texture operations to reference to this particular texture
         unsigned int ID; // 0 is reserved, glGenBuffers() will return non-zero id if success
 

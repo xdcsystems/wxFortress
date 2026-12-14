@@ -174,7 +174,7 @@ bool Shader::checkCompileErrors( unsigned int object, const std::string& type )
         if ( !success )
         {
             GL_CHECK( glGetShaderInfoLog( object, static_cast<GLsizei>( sizeof( infoLog ) ), nullptr, infoLog ) );
-            wxLogDebug( wxT( "| ERROR::SHADER: Compile-time error: Type: %s\n%s\n -- --------------------------------------------------- -- " ), type.c_str(), infoLog );
+            wxLogDebug( wxT( "| ERROR::SHADER: Compile-time error: Type: %s\n%s\n -- --------------------------------------------------- -- " ), wxString( type ), wxString( infoLog ) );
             return false;
         }
     }
@@ -184,7 +184,7 @@ bool Shader::checkCompileErrors( unsigned int object, const std::string& type )
         if ( !success )
         {
             GL_CHECK( glGetProgramInfoLog( object, static_cast<GLsizei>( sizeof( infoLog ) ), nullptr, infoLog ) );
-            wxLogDebug( wxT( "| ERROR::Shader: Link-time error: Type: %s\n%s\n -- --------------------------------------------------- -- " ), type.c_str(), infoLog );
+            wxLogDebug( wxT( "| ERROR::Shader: Link-time error: Type: %s\n%s\n -- --------------------------------------------------- -- " ), wxString( type ), wxString( infoLog ) );
             return false;
         }
     }
