@@ -161,6 +161,27 @@ namespace BioCurator
         return r * std::exp( -static_cast<float>( bioMs ) / 30000.0f );
     }
 
+    // Linear fade times of the one-shot observation impulses (the game decays them at this rate
+    // during play; the bridge keeps the same schedule while it re-feeds a stale snapshot).
+    inline constexpr double kBreachImpulseDecaySec = 3.0;
+    inline constexpr double kSkillShotImpulseDecaySec = 2.0;
+
+    // Pause / NEWROUND: no fresh snapshot arrives and the worker re-feeds the last one. Its
+    // impulses keep fading by the elapsed wall time instead of holding a stale 1.0 for as long as
+    // the player waits; every other field is kept as last observed.
+    inline void decayStaleImpulses( InputSnapshot& in, double elapsedMs ) noexcept
+    {
+        if ( !std::isfinite( elapsedMs ) || elapsedMs <= 0.0 )
+            return;
+        const double dt = elapsedMs / 1000.0;
+        in.breachImpulse = std::isfinite( in.breachImpulse )
+            ? ( std::max )( 0.0, in.breachImpulse - dt / kBreachImpulseDecaySec )
+            : 0.0;
+        in.skillShotImpulse = std::isfinite( in.skillShotImpulse )
+            ? ( std::max )( 0.0, in.skillShotImpulse - dt / kSkillShotImpulseDecaySec )
+            : 0.0;
+    }
+
     // Time-invariant asymmetric EMA of the speed scale: fast down (tau 460 ms, alpha ~0.35 per
     // 200 ms), slow up (tau 1230 ms, alpha ~0.15 per 200 ms). One 200 ms step equals four 50 ms
     // steps toward the same target, so the watchdog tier does not change the response.
@@ -248,7 +269,8 @@ namespace BioCurator
             bool openForTest( const BridgeConfig& cfg );
             // One worker tick with a simulated wall time instead of the measured one. While in
             // Cooldown the simulated wall time counts down the cooldown instead of stepping.
-            // freshInput == false plays a tick without a new snapshot (pause / countdown).
+            // freshInput == false plays a tick without a new snapshot (pause / countdown): like the
+            // worker it re-feeds the last fresh snapshot with faded impulses; only in.flags is used.
             CuratorAdvice stepForTest( const InputSnapshot& in, double simulatedWallMs, bool freshInput = true );
             // Worker-owned speed-control state (test observation only).
             float struggleReliefForTest() const noexcept;

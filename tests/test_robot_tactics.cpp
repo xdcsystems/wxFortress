@@ -751,3 +751,129 @@ TEST( RobotTacticsTest, EndToEndRobotClearsTacticalLevelWithCapsulesAndReds )
     EXPECT_TRUE( redBlastTriggered );
     EXPECT_LT( tick, 25000 );
 }
+
+namespace
+{
+    // Single-ball robot loop (no capsules). Returns the tick at which every brick is gone, or -1.
+    int runRobotUntilCleared( std::vector<BrickItem>& bricks, BallState ball, const ArenaConfig& cfg, int maxTicks,
+                              unsigned int& maxDry, bool& lost )
+    {
+        PaddleState ps { kPaddle, 0.0f };
+        unsigned int dry = 0u;
+        maxDry = 0u;
+        lost = false;
+        for ( int tick = 0; tick < maxTicks; ++tick )
+        {
+            RuntimeContext ctx {};
+            ctx.dryBounces = dry;
+            const TacticalDecision d = RobotTactics::computeTacticalTarget(
+                ball, ps.box, bricks.data(), bricks.size(), nullptr, 0u, cfg, ctx );
+            const float prevX = ps.box.x;
+            RobotTactics::updateTacticalRobotPaddle( ps, ball, d, kDt, cfg, true );
+            const StepEvents ev = stepBall( ball, ps.box, bricks, kDt, cfg, ps.box.x - prevX );
+            if ( ev.hitPaddle )
+                maxDry = ( std::max )( maxDry, ++dry );
+            if ( !ev.hitBricks.empty() )
+                dry = 0u;
+            if ( ev.ballLost )
+            {
+                lost = true;
+                return -1;
+            }
+            if ( std::none_of( bricks.begin(), bricks.end(), []( const BrickItem& b ) { return b.alive; } ) )
+                return tick;
+        }
+        return -1;
+    }
+} // namespace
+
+TEST( RobotTacticsTest, DryBounceEscapeReachesLoneCornerBrick )
+{
+    // A lone brick in a ceiling corner used to trap the robot in an endless rally: empty roof
+    // shots outscored it, and corner grazes predicted by the square Minkowski box kept missing.
+    // Every start must clear it (the previous planner looped for 15000 ticks on several of these).
+    const ArenaConfig cfg = makeCfg();
+    int runs = 0;
+    for ( const float bw : { 57.0f, 80.0f } )
+    {
+        for ( const float bh : { 20.0f, 27.0f } )
+        {
+            for ( const float bx : { 0.0f, cfg.width - bw } )
+            {
+                for ( float sx = 40.0f; sx <= 760.0f; sx += 40.0f )
+                {
+                    for ( const float vx : { 0.0f, 120.0f, -150.0f } )
+                    {
+                        std::vector<BrickItem> bricks { brick( bx, 540.0f, BrickMechanics::kTypeAqua, 1u, bw, bh ) };
+                        unsigned int maxDry = 0u;
+                        bool lost = false;
+                        const int tick = runRobotUntilCleared(
+                            bricks, BallState { { sx, 120.0f }, 8.0f, { vx, -240.0f } }, cfg, 15000, maxDry, lost );
+                        ++runs;
+                        EXPECT_FALSE( lost ) << "bw " << bw << " bh " << bh << " bx " << bx << " sx " << sx << " vx " << vx;
+                        EXPECT_GE( tick, 0 ) << "bw " << bw << " bh " << bh << " bx " << bx << " sx " << sx << " vx " << vx
+                                             << " max dry " << maxDry;
+                    }
+                }
+            }
+        }
+    }
+    EXPECT_EQ( runs, 456 );
+}
+
+TEST( RobotTacticsTest, TraceRespectsRoundedBrickCorners )
+{
+    // Ball radius 8 against a brick at [743, 800] x [540, 560]: the ray below passes the
+    // expanded AABB corner but stays 9.4 px from the real brick corner, so it is not a hit.
+    const ArenaConfig cfg = makeCfg();
+    std::vector<BrickItem> bricks { brick( 743.0f, 540.0f, BrickMechanics::kTypeAqua, 1u, 57.0f, 20.0f ) };
+    RobotTactics::detail::BrickTable table {};
+    RobotTactics::detail::buildBrickTable( bricks.data(), bricks.size(), 8.0f, cfg, table );
+    const float theta = 0.4f * glm::radians( 60.0f );
+    const Vec2 dir { std::sin( theta ), std::cos( theta ) };
+    const auto graze = RobotTactics::detail::traceRay( { 463.6f, 39.0f }, dir, table, cfg, 8.0f, false );
+    EXPECT_EQ( graze.hitCount, 0 );
+    EXPECT_TRUE( graze.reachesRoof );
+
+    // Slightly further right the reflected ray meets the rounded corner: a real hit.
+    const auto hit = RobotTactics::detail::traceRay( { 480.0f, 39.0f }, dir, table, cfg, 8.0f, false );
+    EXPECT_EQ( hit.hitCount, 1 );
+    EXPECT_TRUE( hit.roofDownHit );
+
+    // Face hits are unchanged: straight up into the bottom face.
+    const auto face = RobotTactics::detail::traceRay( { 770.0f, 39.0f }, { 0.0f, 1.0f }, table, cfg, 8.0f, false );
+    EXPECT_EQ( face.hitCount, 1 );
+    EXPECT_FALSE( face.roofDownHit );
+    EXPECT_NEAR( face.firstHitDist, 540.0f - 8.0f - 39.0f, 1e-3f );
+}
+
+TEST( RobotTacticsTest, PierceTraceNeverCountsABrickTwice )
+{
+    const ArenaConfig cfg = makeCfg();
+    // A column the pierce ray passes on the way up and again on the reflected way down.
+    std::vector<BrickItem> bricks { brick( 370.0f, 400.0f ), brick( 370.0f, 460.0f ) };
+    RobotTactics::detail::BrickTable table {};
+    RobotTactics::detail::buildBrickTable( bricks.data(), bricks.size(), 8.0f, cfg, table );
+    const auto tr = RobotTactics::detail::traceRay( { 400.0f, 39.0f }, { 0.0f, 1.0f }, table, cfg, 8.0f, true );
+    EXPECT_TRUE( tr.reachesRoof );
+    EXPECT_EQ( tr.hitCount, 2 );
+    for ( int i = 0; i < tr.hitCount; ++i )
+        for ( int j = 0; j < i; ++j )
+            EXPECT_NE( tr.hits[ static_cast<std::size_t>( i ) ], tr.hits[ static_cast<std::size_t>( j ) ] );
+
+    // Bank shot through a side wall and back: still each brick once.
+    std::vector<BrickItem> wallSide { brick( 700.0f, 300.0f, BrickMechanics::kTypeRed ), brick( 640.0f, 300.0f ) };
+    RobotTactics::detail::buildBrickTable( wallSide.data(), wallSide.size(), 8.0f, cfg, table );
+    const auto bank = RobotTactics::detail::traceRay( { 600.0f, 39.0f }, Vec2 { 0.8f, 0.6f }, table, cfg, 8.0f, true );
+    for ( int i = 0; i < bank.hitCount; ++i )
+        for ( int j = 0; j < i; ++j )
+            EXPECT_NE( bank.hits[ static_cast<std::size_t>( i ) ], bank.hits[ static_cast<std::size_t>( j ) ] );
+
+    // Scoring: a pierce shot through one RED is worth no more than the RED counted once.
+    std::vector<BrickItem> one { brick( 370.0f, 420.0f, BrickMechanics::kTypeRed ) };
+    RuntimeContext pierce {};
+    pierce.pierceActive = true;
+    const BallState ball { { 400.0f, 300.0f }, 8.0f, { 0.0f, -260.0f } };
+    const TacticalDecision d = plan( ball, kPaddle, one, {}, cfg, pierce );
+    EXPECT_LT( d.bestShot.score, 110.0f + 220.0f * 1.15f + 85.0f * 1.15f + 55.0f + 1.0f );
+}

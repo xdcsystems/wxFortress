@@ -591,6 +591,54 @@ TEST(BioCuratorBridge, BallSpeedScale_LifeLostReliefSurvivesPauseAndRecovers) {
 }
 
 // ------------------------------------------------------------------------------------------------
+// Pause / NEWROUND: the worker re-feeds the last snapshot; its breach and skill-shot impulses must
+// fade on the game's schedule instead of staying at 1.0 while the player waits.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, StaleSnapshotImpulsesFadeWhileWaiting) {
+    InputSnapshot s{};
+    s.breachImpulse = 1.0;
+    s.skillShotImpulse = 1.0;
+    s.brickBreakRate = 4.0;
+    decayStaleImpulses(s, 200.0);
+    EXPECT_NEAR(s.breachImpulse, 1.0 - 0.2 / kBreachImpulseDecaySec, 1e-12);
+    EXPECT_NEAR(s.skillShotImpulse, 1.0 - 0.2 / kSkillShotImpulseDecaySec, 1e-12);
+    EXPECT_DOUBLE_EQ(s.brickBreakRate, 4.0);
+    for (int i = 0; i < 15; ++i) decayStaleImpulses(s, 200.0);  // 3.2 s in total
+    EXPECT_DOUBLE_EQ(s.breachImpulse, 0.0);
+    EXPECT_DOUBLE_EQ(s.skillShotImpulse, 0.0);
+    InputSnapshot bad{};
+    bad.breachImpulse = std::numeric_limits<double>::quiet_NaN();
+    bad.skillShotImpulse = 0.5;
+    decayStaleImpulses(bad, 100.0);
+    EXPECT_DOUBLE_EQ(bad.breachImpulse, 0.0);
+    decayStaleImpulses(bad, std::numeric_limits<double>::quiet_NaN());
+    decayStaleImpulses(bad, -50.0);
+    EXPECT_NEAR(bad.skillShotImpulse, 0.45, 1e-12);
+
+    // Bridge level: a breach snapshot followed by 4 s of stale ticks stays active and keeps the
+    // relief latch frozen (no decay without fresh play) while the held impulses fade.
+    BioCuratorBridge b;
+    ASSERT_TRUE(b.openForTest(BridgeConfig{}));
+    InputSnapshot in = calmInput();
+    for (int i = 0; i < 5; ++i) b.stepForTest(in, 20.0);
+    InputSnapshot breach = in;
+    breach.breachImpulse = 1.0;
+    breach.flags = CURATOR_FLAG_LIFE_LOST | CURATOR_FLAG_PUNISH;
+    CuratorAdvice a = b.stepForTest(breach, 20.0, true);
+    ASSERT_TRUE(a.active);
+    const float latched = b.struggleReliefForTest();
+    EXPECT_NEAR(latched, 0.45f, 0.01f);
+    InputSnapshot idle = breach;  // a caller re-passing the stale breach: only its flags count
+    idle.flags = 0u;
+    for (int i = 0; i < 20; ++i) {
+        a = b.stepForTest(idle, 200.0, false);
+        ASSERT_TRUE(a.active);
+    }
+    EXPECT_FLOAT_EQ(b.struggleReliefForTest(), latched);
+
+}
+
+// ------------------------------------------------------------------------------------------------
 // The asymmetric EMA and the relief decay depend on biological time only: one Nominal 200 ms
 // tick equals four Scaled 50 ms ticks.
 // ------------------------------------------------------------------------------------------------

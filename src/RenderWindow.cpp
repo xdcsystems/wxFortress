@@ -307,6 +307,13 @@ void RenderWindow::loadLevel( unsigned short level )
         if ( level != m_currentLevel && m_soundManager )
             m_soundManager->resetCuratorVoiceRound();
         m_currentLevel = level;
+        // After a Game Over / stage reset the cleared telemetry is published only now, once the
+        // shapes carry the new stage and the score telemetry has been re-synced.
+        if ( m_curatorResetSnapshotPending )
+        {
+            m_curatorResetSnapshotPending = false;
+            publishBioCuratorSnapshot();
+        }
         m_newRecordInRound = false;
         m_roundFinishedAwaitingNext = false;
         m_highSpeedTriggeredInRound = false;
@@ -338,8 +345,9 @@ void RenderWindow::resetBallSpeed()
 {
     if ( m_shapesManager )
         m_shapesManager->resetBallSpeed();
-    // Game Over / new stage: publish the cleared telemetry so no breach state leaks into Stage 1.
-    publishBioCuratorSnapshot();
+    // Game Over / new stage: the cleared telemetry (no breach state leaking into Stage 1) is
+    // published by the next loadLevel(), after the new stage and score are in place.
+    m_curatorResetSnapshotPending = true;
     if ( m_soundManager )
         m_soundManager->resetCuratorVoiceRound();
     m_stageIncidents = 0;

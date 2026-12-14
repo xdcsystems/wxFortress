@@ -273,3 +273,31 @@ TEST( CuratorVoiceTest, RoundBudgetCapsProtocolRiskAndPreservesPendingAndCooldow
     EXPECT_EQ( s.request( Id::Escalation, false, false ), Decision::PlayNow );
     EXPECT_EQ( s.roundPlayCount[ CuratorVoice::indexOf( Id::Escalation ) ], 255u );
 }
+
+TEST( CuratorVoiceTest, BlockedProtocolRiskNeverBurnsTheRoundBudget )
+{
+    // ProtocolRisk does not defer: behind a blocking SFX (jingle) it is dropped, and a drop must
+    // leave its one-per-round budget intact for the next risky activation.
+    GateState g {};
+    const std::size_t risk = CuratorVoice::indexOf( Id::ProtocolRisk );
+    for ( int i = 0; i < 5; ++i )
+    {
+        EXPECT_EQ( g.request( Id::ProtocolRisk, false, true ), Decision::Drop );
+        EXPECT_FALSE( g.hasPending );
+        EXPECT_EQ( g.roundPlayCount[ risk ], 0u );
+        EXPECT_DOUBLE_EQ( g.clipCooldownRemaining[ risk ], 0.0 );
+    }
+    // Behind a playing Critical voice it is dropped as well, still without spending the budget.
+    advance( g, 1.0 );
+    ASSERT_EQ( g.request( Id::StageNominal, false, false ), Decision::PlayNow );
+    EXPECT_EQ( g.request( Id::ProtocolRisk, true, false ), Decision::Drop );
+    EXPECT_EQ( g.roundPlayCount[ risk ], 0u );
+
+    // Once nothing blocks it, the first request still plays, and only that one is counted.
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::PlayNow );
+    EXPECT_EQ( g.roundPlayCount[ risk ], 1u );
+
+    // Out-of-range ids never pass the budget check (no out-of-bounds read).
+    EXPECT_FALSE( g.roundCapAllows( Id::Count, CuratorVoice::specFor( Id::ProtocolRisk ) ) );
+    EXPECT_FALSE( g.roundCapAllows( static_cast<Id>( 200 ), CuratorVoice::specFor( Id::Escalation ) ) );
+}

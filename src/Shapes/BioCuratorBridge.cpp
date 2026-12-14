@@ -274,6 +274,8 @@ namespace BioCurator
         std::unique_ptr<BioCore::BioCuratorBrain> brain;
         Watchdog watchdog {};
         InputSnapshot lastInput {};
+        Clock::time_point lastDrainAt {};
+        bool drainedOnce { false };
         uint64_t ticksRan { 0u };
         bool numericalFault { false };
         double cooldownElapsedMs { 0.0 };
@@ -374,7 +376,15 @@ namespace BioCurator
 
         bool drain( InputSnapshot& out ) noexcept
         {
+            const Clock::time_point now = Clock::now();
+            const double elapsedMs = drainedOnce
+                ? std::chrono::duration<double, std::milli>( now - lastDrainAt ).count()
+                : 0.0;
+            lastDrainAt = now;
+            drainedOnce = true;
             const bool fresh = inputBuf.consume( lastInput );
+            if ( !fresh )
+                decayStaleImpulses( lastInput, elapsedMs );
             out = lastInput;
             out.flags = pendingFlags.exchange( 0u, std::memory_order_acq_rel );
             return fresh;
@@ -738,8 +748,20 @@ namespace BioCurator
     {
         if ( !m_impl || !m_impl->testMode )
             return CuratorAdvice {};
-        InputSnapshot x = in;
-        x.flags = static_cast<uint8_t>( x.flags | m_impl->pendingFlags.exchange( 0u, std::memory_order_acq_rel ) );
+        // Mirrors the worker's drain(): a fresh snapshot replaces the held one; a stale tick
+        // re-feeds the held one with its impulses faded by the simulated wall time.
+        InputSnapshot x {};
+        if ( freshInput )
+        {
+            m_impl->lastInput = in;
+            x = in;
+        }
+        else
+        {
+            decayStaleImpulses( m_impl->lastInput, simulatedWallMs );
+            x = m_impl->lastInput;
+        }
+        x.flags = static_cast<uint8_t>( in.flags | m_impl->pendingFlags.exchange( 0u, std::memory_order_acq_rel ) );
         return m_impl->tick( x, simulatedWallMs, true, freshInput );
     }
 

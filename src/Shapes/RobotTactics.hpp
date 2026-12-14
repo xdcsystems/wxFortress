@@ -353,19 +353,40 @@ namespace RobotTactics
 
         // Slab test of the ray o + t * d against an expanded brick box: entry t in (kRayEps, tLimit).
         // A zero direction component never divides: it becomes a containment check on that axis.
-        inline bool rayVsBox( const Vec2& o, const Vec2& d, const CompactBrick& b, float tLimit, float& tOut ) noexcept
+        // A ray segment with its slab reciprocals precomputed once (the per-brick slab test then
+        // needs no division). A near-zero component marks that axis as parallel.
+        struct RaySlab
+        {
+            Vec2 o {};
+            Vec2 inv {};
+            bool flatX { false };
+            bool flatY { false };
+        };
+
+        inline RaySlab makeRaySlab( const Vec2& o, const Vec2& d ) noexcept
+        {
+            RaySlab r {};
+            r.o = o;
+            r.flatX = std::fabs( d.x ) <= kRayEps;
+            r.flatY = std::fabs( d.y ) <= kRayEps;
+            r.inv.x = r.flatX ? 0.0f : 1.0f / d.x;
+            r.inv.y = r.flatY ? 0.0f : 1.0f / d.y;
+            return r;
+        }
+
+        inline bool rayVsBox( const RaySlab& ray, const CompactBrick& b, float tLimit, float& tOut ) noexcept
         {
             float tMin = 0.0f;
             float tMax = tLimit;
-            if ( std::fabs( d.x ) <= kRayEps )
+            if ( ray.flatX )
             {
-                if ( o.x < b.minX || o.x > b.maxX )
+                if ( ray.o.x < b.minX || ray.o.x > b.maxX )
                     return false;
             }
             else
             {
-                float t1 = ( b.minX - o.x ) / d.x;
-                float t2 = ( b.maxX - o.x ) / d.x;
+                float t1 = ( b.minX - ray.o.x ) * ray.inv.x;
+                float t2 = ( b.maxX - ray.o.x ) * ray.inv.x;
                 if ( t1 > t2 )
                     std::swap( t1, t2 );
                 tMin = ( std::max )( tMin, t1 );
@@ -373,15 +394,15 @@ namespace RobotTactics
                 if ( tMin > tMax )
                     return false;
             }
-            if ( std::fabs( d.y ) <= kRayEps )
+            if ( ray.flatY )
             {
-                if ( o.y < b.minY || o.y > b.maxY )
+                if ( ray.o.y < b.minY || ray.o.y > b.maxY )
                     return false;
             }
             else
             {
-                float t1 = ( b.minY - o.y ) / d.y;
-                float t2 = ( b.maxY - o.y ) / d.y;
+                float t1 = ( b.minY - ray.o.y ) * ray.inv.y;
+                float t2 = ( b.maxY - ray.o.y ) * ray.inv.y;
                 if ( t1 > t2 )
                     std::swap( t1, t2 );
                 tMin = ( std::max )( tMin, t1 );
@@ -392,6 +413,36 @@ namespace RobotTactics
             if ( tMin <= kRayEps )
                 return false; // origin inside or behind: not a forward entry
             tOut = tMin;
+            return true;
+        }
+
+        // rayVsBox tests the expanded AABB; the exact Minkowski sum of a box and a disc has rounded
+        // corners (stepBall resolves contacts against the closest box point). Given an AABB entry
+        // at tEntry, returns false when the entry lies in a corner square and the ray misses that
+        // corner's circle (by convexity it then misses the rounded box entirely); otherwise tOut is
+        // the exact entry. Kept out of the per-brick loop: only the nearest candidate is refined.
+        inline bool refineRoundedEntry( const Vec2& o, const Vec2& d, const CompactBrick& b, float tEntry, float& tOut ) noexcept
+        {
+            tOut = tEntry;
+            const float hw = 0.5f * b.w;
+            const float hh = 0.5f * b.h;
+            const float rad = 0.5f * ( b.maxX - b.minX ) - hw;
+            const float px = o.x + d.x * tEntry;
+            const float py = o.y + d.y * tEntry;
+            if ( !( rad > 0.0f ) || !( std::fabs( px - b.cx ) > hw ) || !( std::fabs( py - b.cy ) > hh ) )
+                return true;
+            const float fx = o.x - ( ( px < b.cx ) ? b.cx - hw : b.cx + hw );
+            const float fy = o.y - ( ( py < b.cy ) ? b.cy - hh : b.cy + hh );
+            const float a = d.x * d.x + d.y * d.y;
+            const float hb = fx * d.x + fy * d.y;
+            const float c = fx * fx + fy * fy - rad * rad;
+            const float disc = hb * hb - a * c;
+            if ( !( a > 0.0f ) || disc < 0.0f )
+                return false;
+            const float tc = ( -hb - std::sqrt( disc ) ) / a;
+            if ( !( tc > kRayEps ) )
+                return false;
+            tOut = ( std::max )( tEntry, tc );
             return true;
         }
 
@@ -437,19 +488,53 @@ namespace RobotTactics
                 const float tWall = ( std::min )( tSide, tCeil );
                 const bool open = !std::isfinite( tWall );
                 const float tLimit = open ? openLimit : tWall;
+                const RaySlab slab = makeRaySlab( o, d );
 
                 if ( !pierce )
                 {
+                    // Nearest expanded-AABB entry first, then the rounded-corner refinement of that
+                    // single winner. A corner miss excludes the brick; a corner hit (entry pushed
+                    // later) lowers the limit and rescans for anything entering before it.
                     float best = tLimit;
                     int bestK = -1;
-                    for ( std::size_t k = 0u; k < t.count; ++k )
+                    std::array<int, 4> skip { { -1, -1, -1, -1 } };
+                    int skipCount = 0;
+                    float limit = tLimit;
+                    for ( int pass = 0; pass < 5; ++pass )
                     {
-                        float tk = 0.0f;
-                        if ( rayVsBox( o, d, t.items[ k ], best, tk ) && tk < best )
+                        float tNear = limit;
+                        int nearIdx = -1;
+                        for ( std::size_t k = 0u; k < t.count; ++k )
                         {
-                            best = tk;
-                            bestK = static_cast<int>( k );
+                            float tk = 0.0f;
+                            if ( rayVsBox( slab, t.items[ k ], tNear, tk ) && tk < tNear )
+                            {
+                                const int ki = static_cast<int>( k );
+                                if ( ki == skip[ 0 ] || ki == skip[ 1 ] || ki == skip[ 2 ] || ki == skip[ 3 ] )
+                                    continue;
+                                tNear = tk;
+                                nearIdx = ki;
+                            }
                         }
+                        if ( nearIdx < 0 )
+                            break;
+                        float exact = tNear;
+                        const bool hit = refineRoundedEntry( o, d, t.items[ static_cast<std::size_t>( nearIdx ) ], tNear, exact );
+                        if ( hit && !( exact > tNear ) )
+                        {
+                            best = exact;
+                            bestK = nearIdx;
+                            break;
+                        }
+                        if ( hit && exact < best )
+                        {
+                            best = exact;
+                            bestK = nearIdx;
+                            limit = exact;
+                        }
+                        if ( skipCount == 4 )
+                            break;
+                        skip[ static_cast<std::size_t>( skipCount++ ) ] = nearIdx;
                     }
                     if ( bestK >= 0 )
                     {
@@ -469,8 +554,16 @@ namespace RobotTactics
                     int segCount = 0;
                     for ( std::size_t k = 0u; k < t.count; ++k )
                     {
+                        // A brick already pierced on an earlier segment (before a roof or wall
+                        // reflection) is never counted twice.
+                        bool seen = false;
+                        for ( int h = 0; h < res.hitCount; ++h )
+                            seen = seen || res.hits[ static_cast<std::size_t>( h ) ] == static_cast<int>( k );
+                        if ( seen )
+                            continue;
                         float tk = 0.0f;
-                        if ( !rayVsBox( o, d, t.items[ k ], tLimit, tk ) )
+                        if ( !rayVsBox( slab, t.items[ k ], tLimit, tk ) ||
+                             !refineRoundedEntry( o, d, t.items[ k ], tk, tk ) )
                             continue;
                         if ( segCount == slots && !( tk < segT[ static_cast<std::size_t>( slots - 1 ) ] ) )
                             continue;
@@ -606,7 +699,9 @@ namespace RobotTactics
                     score += 85.0f * s.weights.tunnelWeight;
                 }
             }
-            if ( tr.reachesRoof )
+            // In a dry-bounce loop an empty roof ricochet is not progress: only a roof shot that
+            // also hits a brick keeps its bonus there.
+            if ( tr.reachesRoof && ( tr.hitCount > 0 || s.dryBounces < 2u ) )
                 score += 220.0f * s.weights.tunnelWeight + ( tr.roofDownHit ? 55.0f : 0.0f );
 
             const float absU = std::fabs( uEff );
@@ -839,7 +934,7 @@ namespace RobotTactics
             float bestDesired = clampSafe( landX, minCenter, maxCenter );
             float bestMove = detail::kInf;
             float bestAbsU = detail::kInf;
-            bool anyTarget = false;
+            bool anyBrickHit = false;
 
             const float tti = ( ball.center.y > paddleTopY ) ? ( ball.center.y - paddleTopY ) / ( -ball.vel.y ) : 0.0f;
             for ( std::size_t k = 0u; k < kCandidateAngles; ++k )
@@ -857,7 +952,7 @@ namespace RobotTactics
                 // Overheat (no emergency snap): an unreachable aim point is never worth a breach.
                 if ( !ctx.allowEmergencyCatch && moveDist / vEff > tti - 0.02f )
                     c.score -= 300.0f;
-                anyTarget = anyTarget || c.firstBrickIdx >= 0 || c.reachesRoof;
+                anyBrickHit = anyBrickHit || c.firstBrickIdx >= 0;
 
                 if ( detail::isBetter( c.score, moveDist, std::fabs( uEff ), best.score, bestMove, bestAbsU ) )
                 {
@@ -868,11 +963,17 @@ namespace RobotTactics
                 }
             }
 
-            if ( ctx.dryBounces >= 2u && !anyTarget )
+            if ( ctx.dryBounces >= 2u && ( !anyBrickHit || ctx.dryBounces >= 4u ) )
             {
-                // Deterministic alternating bank angle breaks any vertical stalemate.
-                const float sign = ( ( ctx.dryBounces % 2u ) == 0u ) ? 1.0f : -1.0f;
-                const float mag = ( std::min )( kMaxSafeU, 0.35f + 0.12f * static_cast<float>( ( ctx.dryBounces - 2u ) % 4u ) );
+                // Deterministic alternating bank angle breaks any stalemate: no brick in sight, or
+                // the predicted hits keep missing (e.g. a lone brick in a ceiling corner).
+                // Sign alternates every bounce; the magnitude walks a golden-ratio (Weyl) sequence,
+                // which never repeats, so the ball cannot lock into a periodic orbit around a target.
+                const unsigned int step = ctx.dryBounces - 2u;
+                const float sign = ( ( step % 2u ) == 0u ) ? 1.0f : -1.0f;
+                const double phase = 0.6180339887498949 * static_cast<double>( step % 4096u );
+                const float frac = static_cast<float>( phase - std::floor( phase ) );
+                const float mag = ( std::min )( kMaxSafeU, 0.30f + ( kMaxSafeU - 0.30f ) * frac );
                 float desired = clampSafe( landX - sign * mag * halfW, minCenter, maxCenter );
                 desired = clampSafe( desired, landX - kMaxSafeU * halfW, landX + kMaxSafeU * halfW );
                 desired = clampSafe( desired, minCenter, maxCenter );

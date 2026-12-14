@@ -917,6 +917,20 @@ namespace Shapes::Physics
         return std::clamp( cur + delta, kBioSpeedScaleMin, kBioSpeedScaleMax );
     }
 
+    // Applied scale at a serve under the level-start ceiling: an upward Bio-AI scale is trimmed so
+    // that baseSpeed * scale never exceeds max(baseSpeed, ceiling). The result is the scale that
+    // stays applied in flight, so a later re-apply (first brick hit) is continuous with the launch.
+    inline float launchBioSpeedScale( float baseSpeed, float targetScale, float ceiling ) noexcept
+    {
+        const float s = sanitizeBioSpeedScale( targetScale );
+        if ( !( s > 1.0f ) || !std::isfinite( baseSpeed ) || !( baseSpeed > 0.0f ) || !std::isfinite( ceiling ) )
+            return s;
+        const float cap = ( std::max )( baseSpeed, ceiling );
+        if ( baseSpeed * s <= cap )
+            return s;
+        return sanitizeBioSpeedScale( cap / baseSpeed );
+    }
+
     namespace detail
     {
         // Same formula as AiProtocols::applyLimiterBoost (kept here to avoid a header cycle).

@@ -49,8 +49,8 @@ namespace
 
     // BioCore Curator observation counters and hint gates.
     constexpr float kCuratorBrickRateTauSec = 2.0f;
-    constexpr float kCuratorSkillShotDecaySec = 2.0f;
-    constexpr float kCuratorBreachDecaySec = 3.0f;
+    constexpr float kCuratorSkillShotDecaySec = static_cast<float>( BioCurator::kSkillShotImpulseDecaySec );
+    constexpr float kCuratorBreachDecaySec = static_cast<float>( BioCurator::kBreachImpulseDecaySec );
     constexpr float kCuratorDryBounceNorm = 5.0f;
 }
 
@@ -373,10 +373,15 @@ void ShapesManager::initBallVelocity()
     }
 
     // Bio-AI flow scale is applied immediately at launch (exactly 1 while the Curator is inactive).
-    m_appliedBioSpeedScale = targetBioSpeedScale();
+    // Launch cap: a clean clear never launches the next level above its start ceiling, and the
+    // trimmed scale is the one kept in flight (no speed jump on the first brick hit).
     BallInstance& primary = m_balls.front();
     primary.baseSpeed = std::clamp( m_currentBallSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
-    float launchSpeed = Physics::effectiveBallSpeed(
+    m_appliedBioSpeedScale = Physics::launchBioSpeedScale(
+        primary.baseSpeed,
+        targetBioSpeedScale(),
+        StageDirector::profileForStage( m_stage ).levelStartMaxSpeed );
+    const float launchSpeed = Physics::effectiveBallSpeed(
         primary.baseSpeed,
         false,
         m_appliedBioSpeedScale,
@@ -384,12 +389,6 @@ void ShapesManager::initBallVelocity()
         m_arenaCfg.maxSpeed,
         AiProtocols::kLimiterMaxSpeed,
         kInitialBallSpeedPxPerSec );
-    if ( m_appliedBioSpeedScale > 1.0f )
-    {
-        // Launch cap: a clean clear never launches the next level above its start ceiling.
-        const float cap = ( std::max )( primary.baseSpeed, StageDirector::profileForStage( m_stage ).levelStartMaxSpeed );
-        launchSpeed = ( std::min )( launchSpeed, cap );
-    }
 
     const float rad = glm::radians( static_cast<float>( angleDeg ) );
     const Physics::Vec2 vel {

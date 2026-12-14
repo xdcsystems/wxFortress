@@ -120,8 +120,11 @@ namespace CuratorVoice
             roundPlayCount.fill( 0u );
         }
 
+        // An out-of-range id is never allowed (no out-of-bounds read of roundPlayCount).
         bool roundCapAllows( Id id, const ClipSpec& spec ) const noexcept
         {
+            if ( !isValid( id ) )
+                return false;
             return spec.maxPlaysPerRound == 0u || roundPlayCount[ indexOf( id ) ] < spec.maxPlaysPerRound;
         }
 

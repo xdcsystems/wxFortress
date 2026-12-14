@@ -467,6 +467,43 @@ TEST_F( BallPhysicsTest, CanonicalSpeed_NoClampInversionOrLimiterDrift )
                                                     std::numeric_limits<float>::infinity(), kCap, kFloor ) ) );
 }
 
+TEST_F( BallPhysicsTest, LaunchCeiling_HoldsThroughFirstBrickHit )
+{
+    const float minS = cfg.minSpeed;
+    const float maxS = cfg.maxSpeed;
+    constexpr float kCap = 580.0f;
+    constexpr float kFloor = 187.5f;
+    constexpr float kCeiling = 360.0f; // levelStartMaxSpeed at the start of a level
+
+    // Serve at base 360 after a clean clear (target 1.12): the launch stays at the ceiling and the
+    // applied scale is trimmed with it, so the first brick hit only adds the normal step instead of
+    // jumping to 361.25 * 1.12 = 404.6 px/s in mid-air.
+    for ( const float base : { 300.0f, 330.0f, 360.0f, 420.0f } )
+    {
+        const float scale = launchBioSpeedScale( base, 1.12f, kCeiling );
+        const float launch = effectiveBallSpeed( base, false, scale, minS, maxS, kCap, kFloor );
+        EXPECT_LE( launch, ( std::max )( base, kCeiling ) + 1e-3f ) << "base " << base;
+        EXPECT_GE( scale, 1.0f );
+        EXPECT_LE( scale, kBioSpeedScaleMax );
+
+        const float afterBrick =
+            effectiveBallSpeed( base + cfg.speedStepOnBrick, false, scale, minS, maxS, kCap, kFloor );
+        EXPECT_GE( afterBrick, launch );
+        EXPECT_LE( afterBrick - launch, cfg.speedStepOnBrick * kBioSpeedScaleMax + 1e-3f ) << "base " << base;
+    }
+    // Below the ceiling the full scale is kept: 300 * 1.12 = 336 <= 360.
+    EXPECT_FLOAT_EQ( launchBioSpeedScale( 300.0f, 1.12f, kCeiling ), 1.12f );
+    // At or above the ceiling no upward scale survives the serve.
+    EXPECT_FLOAT_EQ( launchBioSpeedScale( 360.0f, 1.12f, kCeiling ), 1.0f );
+    EXPECT_FLOAT_EQ( launchBioSpeedScale( 420.0f, 1.12f, kCeiling ), 1.0f );
+    // Damping and neutral scales are never touched; non-finite inputs stay safe.
+    EXPECT_FLOAT_EQ( launchBioSpeedScale( 360.0f, 0.85f, kCeiling ), 0.85f );
+    EXPECT_FLOAT_EQ( launchBioSpeedScale( 360.0f, 1.0f, kCeiling ), 1.0f );
+    EXPECT_FLOAT_EQ( launchBioSpeedScale( 360.0f, std::numeric_limits<float>::quiet_NaN(), kCeiling ), 1.0f );
+    EXPECT_FLOAT_EQ( launchBioSpeedScale( std::numeric_limits<float>::quiet_NaN(), 1.12f, kCeiling ), 1.12f );
+    EXPECT_FLOAT_EQ( launchBioSpeedScale( 360.0f, 1.12f, std::numeric_limits<float>::infinity() ), 1.12f );
+}
+
 TEST_F( BallPhysicsTest, PredictLandingX_InvariantUnderBioSpeedScale )
 {
     std::vector<BrickItem> bricks;
