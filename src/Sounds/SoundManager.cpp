@@ -419,7 +419,8 @@ int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer, double
             static_cast<ALsizei>( pcm.size() * sizeof( int16_t ) ),
             kTargetRate );
     }
-    if ( *buffer == 0 || alGetError() != AL_NO_ERROR )
+    const ALenum alErr = alGetError(); // always read: also clears the error state
+    if ( *buffer == 0 || alErr != AL_NO_ERROR )
     {
         if ( *buffer != 0 )
             alDeleteBuffers( 1, buffer );

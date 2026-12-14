@@ -143,13 +143,31 @@ void RenderWindow::ensureContextCurrent()
     // Skip the redundant glXMakeCurrent round trip when this context is already bound. wxGLContext
     // does not expose its GLXContext on X11, so the one bound by our last SetCurrent() is remembered.
     const GLXContext current = glXGetCurrentContext();
-    if ( current != nullptr && static_cast<const void*>( current ) == m_boundGlxContext && glXGetCurrentDrawable() != 0 )
+    const GLXDrawable drawable = glXGetCurrentDrawable();
+    if ( current != nullptr && drawable != 0 &&
+         static_cast<const void*>( current ) == m_boundGlxContext &&
+         static_cast<unsigned long>( drawable ) == m_boundGlxDrawable )
         return;
-    m_boundGlxContext = SetCurrent( *m_context ) ? static_cast<const void*>( glXGetCurrentContext() ) : nullptr;
+    if ( SetCurrent( *m_context ) )
+    {
+        cacheBoundGlxContext();
+        return;
+    }
+    m_boundGlxContext = nullptr;
+    m_boundGlxDrawable = 0;
     return;
 #endif
     SetCurrent( *m_context );
 }
+
+#if ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+// Remembers what our successful SetCurrent() bound, for ensureContextCurrent().
+void RenderWindow::cacheBoundGlxContext()
+{
+    m_boundGlxContext = static_cast<const void*>( glXGetCurrentContext() );
+    m_boundGlxDrawable = static_cast<unsigned long>( glXGetCurrentDrawable() );
+}
+#endif
 
 // Queries the refresh period of the display hosting this window (DWM on Win32, wxDisplay elsewhere).
 // Called on swap setup and after every host move, so a monitor with another refresh rate is picked up.
@@ -434,6 +452,7 @@ void RenderWindow::resetSimulationTiming()
 {
     if ( m_timer )
         m_timer->start();
+    m_sleptSinceLastStep = false;
     FramePacing::resetFrameTiming( m_framePacer );
     FramePacing::resetFixedStep( m_fixedStep );
     if ( m_shapesManager )
@@ -726,7 +745,7 @@ void RenderWindow::ensureMouseClipIntact()
     if ( !top )
         return;
     const HWND topHwnd = static_cast<HWND>( top->GetHWND() );
-    if ( ::GetForegroundWindow() != topHwnd )
+    if ( !topHwnd || ::GetForegroundWindow() != topHwnd )
     {
         pauseForDeactivation();
         return;
@@ -876,6 +895,9 @@ void RenderWindow::onIdle( wxIdleEvent &event )
     if ( FramePacing::shouldStep( m_framePacer, elapsedSec ) )
     {
         m_timer->start();
+        // A frame stretched by idle sleeps is not evidence of a blocking present (-1 = ignore).
+        const double frameElapsedMs = m_sleptSinceLastStep ? -1.0 : elapsedSec * 1000.0;
+        m_sleptSinceLastStep = false;
         const double dtSec = FramePacing::computeStepDt( m_framePacer, elapsedSec );
 
         m_impactFeedback.step( dtSec );
@@ -1010,7 +1032,7 @@ void RenderWindow::onIdle( wxIdleEvent &event )
                 std::chrono::steady_clock::now() - syncStart ).count();
             // The whole frame duration lets a working DwmFlush() on 120/144 Hz (or after a heavy
             // 60 Hz frame) hold external pacing even though the flush itself waited < 2 ms.
-            FramePacing::recordSyncDuration( m_framePacer, syncOk, syncMs, FramePacing::Config {}, elapsedSec * 1000.0 );
+            FramePacing::recordSyncDuration( m_framePacer, syncOk, syncMs, FramePacing::Config {}, frameElapsedMs );
             if ( !m_framePacer.paceExternally )
             {
                 m_useDwmPacing = false;
@@ -1026,7 +1048,7 @@ void RenderWindow::onIdle( wxIdleEvent &event )
             render();
             const double presentMs = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - presentStart ).count();
-            FramePacing::recordSyncDuration( m_framePacer, true, presentMs, FramePacing::Config {}, elapsedSec * 1000.0 );
+            FramePacing::recordSyncDuration( m_framePacer, true, presentMs, FramePacing::Config {}, frameElapsedMs );
         }
 
         const bool isStaticState = ( m_state == State::PAUSE || m_state == State::HELP );
@@ -1038,6 +1060,7 @@ void RenderWindow::onIdle( wxIdleEvent &event )
     else
     {
         wxMilliSleep( FramePacing::computeSleepMs( m_framePacer, elapsedSec ) );
+        m_sleptSinceLastStep = true;
     }
 
     event.RequestMore();
@@ -1175,6 +1198,9 @@ void RenderWindow::onSize( wxSizeEvent &event )
     {
         if ( SetCurrent( *m_context ) )
         {
+#if ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+            cacheBoundGlxContext();
+#endif
             initializeGLEW();
             setupGraphics();
 
@@ -1194,6 +1220,12 @@ void RenderWindow::onSize( wxSizeEvent &event )
         throw std::runtime_error( "Unable to set context current." );
     }
 
+    // A resize may realize a new GL drawable: drop the cached binding so resize() rebinds and
+    // re-caches through ensureContextCurrent().
+#if ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+    m_boundGlxContext = nullptr;
+    m_boundGlxDrawable = 0;
+#endif
     resize( event.GetSize() );
     syncMouseLock();
 }

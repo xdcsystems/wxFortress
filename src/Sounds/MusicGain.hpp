@@ -97,11 +97,12 @@ namespace MusicGain
         double dtSec,
         const MusicGainConfig& cfg = {} ) noexcept
     {
+        // First: sanitizes non-finite duck timers even when dt itself is invalid.
+        stepDuckTimers( state, dtSec, cfg );
         if ( !MathUtil::isPositiveFinite( dtSec ) )
             return false;
 
         const double clampedDt = ( std::min )( dtSec, cfg.maxDtSec );
-        stepDuckTimers( state, dtSec, cfg );
 
         const float target = computeTargetMusicGain( state, cfg );
         const float diff = target - state.currentGain;

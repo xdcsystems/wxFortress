@@ -231,6 +231,98 @@ TEST( FramePacerTest, FrameDurationAloneNeverEntersExternalPacing )
     EXPECT_EQ( st.fastSyncStreak, 0 );
 }
 
+namespace
+{
+    struct IdleLoopResult
+    {
+        int steps { 0 };                       // simulation steps until fallback (or the cap)
+        bool fellBack { false };               // paceExternally went true -> false
+        unsigned long maxExternalSleepMs { 0 }; // longest sleep requested while externally paced
+        int sleepsWhileExternal { 0 };
+    };
+
+    // Mirrors RenderWindow::onIdle(): step when shouldStep() allows it, otherwise sleep
+    // computeSleepMs() (plus a fixed OS oversleep) and mark the next step as sleep-stretched, which
+    // passes frameElapsedMs = -1 to recordSyncDuration().
+    IdleLoopResult runIdleLoop( double hz, double workMs, double syncWaitMs, double oversleepMs, int maxSteps )
+    {
+        FramePacing::State st {};
+        FramePacing::setNominalPeriodSec( st, 1.0 / hz );
+        st.paceExternally = true;
+
+        IdleLoopResult r {};
+        // Steady state: the previous step (work + sync) has just completed.
+        double lastStepMs = 0.0;
+        double nowMs = workMs + syncWaitMs;
+        bool slept = false;
+        for ( int guard = 0; guard < maxSteps * 64 && r.steps < maxSteps; ++guard )
+        {
+            const double elapsedMs = nowMs - lastStepMs;
+            if ( FramePacing::shouldStep( st, elapsedMs / 1000.0 ) )
+            {
+                const double frameElapsedMs = slept ? -1.0 : elapsedMs;
+                slept = false;
+                lastStepMs = nowMs;
+                nowMs += workMs + syncWaitMs;
+                FramePacing::recordSyncDuration( st, true, syncWaitMs, FramePacing::Config {}, frameElapsedMs );
+                ++r.steps;
+                if ( !st.paceExternally )
+                {
+                    r.fellBack = true;
+                    return r;
+                }
+                continue;
+            }
+
+            const unsigned long sleepMs = FramePacing::computeSleepMs( st, elapsedMs / 1000.0 );
+            if ( st.paceExternally )
+            {
+                r.maxExternalSleepMs = ( std::max )( r.maxExternalSleepMs, sleepMs );
+                ++r.sleepsWhileExternal;
+            }
+            nowMs += static_cast<double>( sleepMs ) + oversleepMs;
+            slept = true;
+        }
+        return r;
+    }
+} // namespace
+
+TEST( FramePacerTest, IdleLoopNonBlockingSyncLeavesExternalPacingAt144And240Hz )
+{
+    // Non-blocking VSync / DWM (0.2 ms wait, 0.2 ms of work) with a 1 ms OS oversleep per sleep:
+    // a 4 ms idle sleep would stretch every frame above 0.70 * period on 144 / 240 Hz and hold
+    // external pacing forever. Sleeps are now capped at 1 ms and a sleep-stretched frame never
+    // counts as evidence, so the loop falls back after exactly fastSyncFallbackCount steps.
+    for ( const double hz : { 144.0, 240.0 } )
+    {
+        const IdleLoopResult r = runIdleLoop( hz, 0.2, 0.2, 1.0, 200 );
+        EXPECT_TRUE( r.fellBack ) << hz << " Hz";
+        EXPECT_EQ( r.steps, FramePacing::Config {}.fastSyncFallbackCount ) << hz << " Hz";
+        EXPECT_GT( r.sleepsWhileExternal, 0 ) << hz << " Hz";
+        EXPECT_LE( r.maxExternalSleepMs, 1UL ) << hz << " Hz";
+    }
+
+    // The same loop without any OS oversleep falls back as well.
+    EXPECT_TRUE( runIdleLoop( 240.0, 0.2, 0.2, 0.0, 200 ).fellBack );
+}
+
+TEST( FramePacerTest, IdleLoopWorkingLowWaitDwmFlushStaysExternallyPaced )
+{
+    // Positive control: a working DwmFlush() on 144 Hz (6.1 ms of work, 0.8 ms flush) never needs an
+    // idle sleep, so every frame carries its real duration and external pacing is held.
+    const IdleLoopResult r = runIdleLoop( 144.0, 6.1, 0.8, 1.0, 200 );
+    EXPECT_FALSE( r.fellBack );
+    EXPECT_EQ( r.steps, 200 );
+    EXPECT_EQ( r.sleepsWhileExternal, 0 );
+
+    // computeSleepMs() is capped at 1 ms while externally paced, even far from the next refresh.
+    FramePacing::State st {};
+    st.paceExternally = true;
+    EXPECT_EQ( FramePacing::computeSleepMs( st, 0.0 ), 1UL );
+    st.paceExternally = false;
+    EXPECT_EQ( FramePacing::computeSleepMs( st, 0.0 ), 4UL );
+}
+
 TEST( FramePacerTest, SoftwareFallbackPacesAtTrueRefreshAndSleepsBounded )
 {
     FramePacing::State st {};
