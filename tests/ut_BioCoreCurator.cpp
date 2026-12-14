@@ -324,6 +324,101 @@ TEST(BioCuratorBridge, Watchdog_ConservationAndNaNFault) {
 }
 
 // ------------------------------------------------------------------------------------------------
+// CPU overload (Cooldown / Disabled without a numerical fault): the heavy consolidateStep is
+// skipped, but the session's learning is still saved on request and by stop().
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, Overload_SkipsConsolidation_ButShutdownStillSaves) {
+    const InputSnapshot in = calmInput();
+    InputSnapshot bad = in;
+    bad.resonanceNorm = std::numeric_limits<double>::quiet_NaN();
+
+    // Cooldown: consolidation skipped; an explicit save request still writes the brain.
+    const std::string path = tempBrainPath("overload_cooldown");
+    removeBrainFiles(path);
+    {
+        BridgeConfig cfg{};
+        cfg.brainPath = path;
+        BioCuratorBridge b;
+        ASSERT_TRUE(b.openForTest(cfg));
+        CuratorAdvice a = b.stepForTest(in, 20.0);
+        ASSERT_TRUE(a.active);
+        a = b.stepForTest(bad, 20.0);
+        ASSERT_EQ(a.tier, WatchdogTier::Cooldown);
+        ASSERT_FALSE(b.numericalFault());
+
+        const uint32_t consolidations = b.completedConsolidations();
+        EXPECT_FALSE(b.consolidateForTest(false));
+        EXPECT_EQ(b.completedConsolidations(), consolidations);
+        EXPECT_TRUE(b.consolidateForTest(true));
+        EXPECT_EQ(b.completedConsolidations(), consolidations);
+        EXPECT_EQ(b.completedSaves(), 1u);
+
+        const uint32_t saves = b.completedSaves();
+        b.stop();
+        EXPECT_EQ(b.completedSaves(), saves + 1u);   // final save, consolidation skipped
+        EXPECT_EQ(b.completedConsolidations(), consolidations);
+    }
+    {
+        BioCore::LoadStatus st = BioCore::LoadStatus::ResetToDefault;
+        EXPECT_GE(savedTickCount(path, st), 1u);
+        EXPECT_EQ(st, BioCore::LoadStatus::LoadedV15);
+    }
+    removeBrainFiles(path);
+
+    // Disabled (third trip): no consolidation, stop() still saves the valid learned state.
+    const std::string pathDisabled = tempBrainPath("overload_disabled");
+    removeBrainFiles(pathDisabled);
+    {
+        BridgeConfig cfg{};
+        cfg.brainPath = pathDisabled;
+        BioCuratorBridge b;
+        ASSERT_TRUE(b.openForTest(cfg));
+        CuratorAdvice a = b.stepForTest(in, 20.0);
+        ASSERT_TRUE(a.active);
+        a = b.stepForTest(bad, 20.0);
+        a = b.stepForTest(bad, kCooldownMs);
+        a = b.stepForTest(bad, kCooldownMs);
+        ASSERT_EQ(a.tier, WatchdogTier::Disabled);
+        ASSERT_FALSE(b.numericalFault());
+
+        const uint32_t consolidations = b.completedConsolidations();
+        EXPECT_FALSE(b.consolidateForTest(false));
+        EXPECT_EQ(b.completedConsolidations(), consolidations);
+        EXPECT_EQ(b.completedSaves(), 0u);
+
+        b.stop();
+        EXPECT_EQ(b.completedSaves(), 1u);
+        EXPECT_EQ(b.completedConsolidations(), consolidations);
+    }
+    {
+        BioCore::LoadStatus st = BioCore::LoadStatus::ResetToDefault;
+        EXPECT_GE(savedTickCount(pathDisabled, st), 1u);
+        EXPECT_EQ(st, BioCore::LoadStatus::LoadedV15);
+    }
+    removeBrainFiles(pathDisabled);
+
+    // A numerical fault still forbids every save, overload or not.
+    const std::string pathFault = tempBrainPath("overload_fault");
+    removeBrainFiles(pathFault);
+    {
+        BridgeConfig cfg{};
+        cfg.brainPath = pathFault;
+        BioCuratorBridge b;
+        ASSERT_TRUE(b.openForTest(cfg));
+        ASSERT_TRUE(b.stepForTest(in, 20.0).active);
+        b.injectConservationFaultForTest(1e-6);
+        const CuratorAdvice a = b.stepForTest(in, 20.0);
+        ASSERT_EQ(a.tier, WatchdogTier::Cooldown);
+        ASSERT_TRUE(b.numericalFault());
+        EXPECT_FALSE(b.consolidateForTest(true));
+        b.stop();
+        EXPECT_EQ(b.completedSaves(), 0u);
+        EXPECT_TRUE(fileBytes(pathFault).empty());
+    }
+    removeBrainFiles(pathFault);
+}
+
+// ------------------------------------------------------------------------------------------------
 // Bounded modulators and the bit-identical fallback of an inactive advice.
 // ------------------------------------------------------------------------------------------------
 TEST(BioCuratorBridge, Modulators_BoundedAndNeutralFallback) {

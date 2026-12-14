@@ -131,7 +131,7 @@ void ParticleGenerator::draw()
 
     static_assert( sizeof( ParticleVertex ) == 8 * sizeof( float ), "ParticleVertex must be tightly packed" );
     const auto maxBytes = static_cast<GLsizeiptr>( m_particles.size() * 6 * sizeof( ParticleVertex ) );
-    const auto usedBytes = std::min(
+    const auto usedBytes = ( std::min )(
         maxBytes,
         static_cast<GLsizeiptr>( m_vertexBuf.size() * sizeof( ParticleVertex ) ) );
     const unsigned int activeVbo = m_VBOs[ m_vboIdx ].id();
@@ -232,13 +232,36 @@ void ParticleGenerator::clear()
     {
         particle.Life = 0.f;
     }
+    m_lastUsedParticle = 0;
 }
 
 unsigned int ParticleGenerator::firstUnusedParticle()
 {
-    // first search from last used particle, this will usually return almost instantly
-    const auto iter = std::find_if( m_particles.begin(), m_particles.end(), []( const auto& patrticle ) {
-        return patrticle.Life <= 0;
-    } );
-    return iter == m_particles.end() ? 0 : std::distance( m_particles.begin(), iter );
+    // Search from the last used particle first (usually returns almost instantly), then wrap around.
+    const size_t count = m_particles.size();
+    if ( count == 0 )
+        return 0;
+    if ( m_lastUsedParticle >= count )
+        m_lastUsedParticle = 0;
+
+    for ( size_t idx = m_lastUsedParticle; idx < count; ++idx )
+    {
+        if ( m_particles[ idx ].Life <= 0.0f )
+        {
+            m_lastUsedParticle = idx;
+            return static_cast<unsigned int>( idx );
+        }
+    }
+    for ( size_t idx = 0; idx < m_lastUsedParticle; ++idx )
+    {
+        if ( m_particles[ idx ].Life <= 0.0f )
+        {
+            m_lastUsedParticle = idx;
+            return static_cast<unsigned int>( idx );
+        }
+    }
+
+    // All particles alive: override the first one (same policy as before).
+    m_lastUsedParticle = 0;
+    return 0;
 }

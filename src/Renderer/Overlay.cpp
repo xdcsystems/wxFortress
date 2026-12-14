@@ -35,6 +35,8 @@ void Overlay::resize( const wxSize& size )
 
 void Overlay::showPause() const
 {
+    if ( !m_pauseTex || !m_renderer || m_pauseTex->Width <= 0 || m_pauseTex->Height <= 0 )
+        return;
     m_pauseTex->bind();
     m_renderer->drawSprite(
         { 0.0f, m_size.y - m_pauseTex->Height },

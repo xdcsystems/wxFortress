@@ -90,9 +90,17 @@ bool App::OnInit()
 
             return true;
         }
+        // Create() failed before the frame became a top-level window: nothing else owns it.
+        if ( m_mainFrame && !wxTopLevelWindows.Find( m_mainFrame ) )
+            delete m_mainFrame;
+        m_mainFrame = nullptr;
     }
     catch ( const std::exception& e )
     {
+        // A frame already registered as a top-level window is destroyed by wxWidgets itself.
+        if ( m_mainFrame && !wxTopLevelWindows.Find( m_mainFrame ) )
+            delete m_mainFrame;
+        m_mainFrame = nullptr;
         wxMessageBox( e.what(), "Exception Caught", wxOK );
     }
   
@@ -116,7 +124,8 @@ bool App::OnExceptionInMainLoop()
     }
     catch ( const std::exception& e )
     {
-        m_mainFrame->stop();
+        if ( m_mainFrame && wxTopLevelWindows.Find( m_mainFrame ) && !m_mainFrame->IsBeingDeleted() )
+            m_mainFrame->stop();
         wxMessageBox( e.what(), "Exception Caught", wxOK );
     }
     return false;

@@ -5,6 +5,10 @@
 #include <memory> 
 #include <wx/glcanvas.h>
 
+#if defined( _WIN32 )
+    #include <wx/msw/wrapwin.h> // RECT
+#endif
+
 #include "Common/FramePacer.hpp"
 #include "Common/InputPolicy.hpp"
 #include "Shapes/BioCuratorBridge.hpp"
@@ -81,6 +85,7 @@ class RenderWindow final : public wxGLCanvas
         void onKillFocus( wxFocusEvent& );
         void onMouseMove( wxMouseEvent& );
         void onMouseEnter( wxMouseEvent& );
+        void onMouseLeave( wxMouseEvent& );
         void onLeftDown( wxMouseEvent& );
         void onWndInitialized( wxCommandEvent& );
         void onScoreIncreased( wxCommandEvent& );
@@ -104,6 +109,7 @@ class RenderWindow final : public wxGLCanvas
         void syncMouseLock( bool cursorInsideClient );
         bool applyMouseLock();
         void releaseMouseLock();
+        void ensureMouseClipIntact();
         void pauseForDeactivation();
         bool render();
         void renderHud();
@@ -111,6 +117,7 @@ class RenderWindow final : public wxGLCanvas
         void setupGraphics();
         void ensureContextCurrent();
         void configureSwapAndPacing();
+        void refreshNominalDisplayPeriod();
         bool waitForVBlank();
         void resetSimulationTiming();
         void startBioCurator();
@@ -166,6 +173,11 @@ class RenderWindow final : public wxGLCanvas
         bool m_mouseLockArmed { false };
         bool m_hostActive { true };
         bool m_hostIconized { false };
+#if defined( _WIN32 )
+        RECT m_activeClipRect {}; // screen rect last passed to ::ClipCursor (zeroed on release)
+#elif ( defined( __linux__ ) || defined( __LINUX__ ) ) && ( !defined( wxUSE_GLCANVAS_EGL ) || !wxUSE_GLCANVAS_EGL )
+        const void* m_boundGlxContext { nullptr }; // GLXContext bound by the last SetCurrent() (X11)
+#endif
 
         State m_state { State::PLAY };
         State m_prevState { State::NEWROUND };

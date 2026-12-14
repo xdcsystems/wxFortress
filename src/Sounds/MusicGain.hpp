@@ -69,6 +69,29 @@ namespace MusicGain
         return tempActive || voiceActive || gainPending;
     }
 
+    /**
+     * Advances the temporary and voice duck timers (non-finite timers are sanitized to 0). Also called
+     * while music is stopped, so a track started later never resumes with a stale duck.
+     */
+    inline void stepDuckTimers(
+        MusicGainState& state,
+        double dtSec,
+        const MusicGainConfig& cfg = {} ) noexcept
+    {
+        if ( !std::isfinite( state.tempDuckRemaining ) )
+            state.tempDuckRemaining = 0.0;
+        if ( !std::isfinite( state.voiceDuckRemaining ) )
+            state.voiceDuckRemaining = 0.0;
+        if ( !MathUtil::isPositiveFinite( dtSec ) )
+            return;
+
+        const double clampedDt = ( std::min )( dtSec, cfg.maxDtSec );
+        if ( state.tempDuckRemaining > 0.0 )
+            state.tempDuckRemaining = ( std::max )( 0.0, state.tempDuckRemaining - clampedDt );
+        if ( state.voiceDuckRemaining > 0.0 )
+            state.voiceDuckRemaining = ( std::max )( 0.0, state.voiceDuckRemaining - clampedDt );
+    }
+
     inline bool stepMusicGain(
         MusicGainState& state,
         double dtSec,
@@ -78,14 +101,7 @@ namespace MusicGain
             return false;
 
         const double clampedDt = ( std::min )( dtSec, cfg.maxDtSec );
-        if ( state.tempDuckRemaining > 0.0 )
-        {
-            state.tempDuckRemaining = ( std::max )( 0.0, state.tempDuckRemaining - clampedDt );
-        }
-        if ( !std::isfinite( state.voiceDuckRemaining ) )
-            state.voiceDuckRemaining = 0.0;
-        else if ( state.voiceDuckRemaining > 0.0 )
-            state.voiceDuckRemaining = ( std::max )( 0.0, state.voiceDuckRemaining - clampedDt );
+        stepDuckTimers( state, dtSec, cfg );
 
         const float target = computeTargetMusicGain( state, cfg );
         const float diff = target - state.currentGain;

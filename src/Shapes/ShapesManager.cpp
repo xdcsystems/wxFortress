@@ -138,6 +138,7 @@ BioCurator::InputSnapshot ShapesManager::curatorSnapshot() const noexcept
 
 void ShapesManager::loadLevel( unsigned short level, unsigned short stage )
 {
+    m_physBricksDirty = true;
     m_stage = stage;
     m_resonance.reset();
     m_paddleRecoil.reset();
@@ -478,6 +479,7 @@ void ShapesManager::run( bool bNewRound )
 void ShapesManager::stop()
 {
     m_state = State::STOPPED;
+    clearPaddleKeys();
     m_isRoundCompleted = false;
     m_robotDryBounces = 0;
     m_hasMouseTarget = false;
@@ -545,9 +547,9 @@ void ShapesManager::updatePaddleInput( float dtSec, int remainingSteps )
     paddleCfg.paddleMaxSpeed *= speedScale;
 
     int moveDir = 0;
-    if ( wxGetKeyState( WXK_LEFT ) )
+    if ( m_keyLeftHeld )
         moveDir = -1;
-    else if ( wxGetKeyState( WXK_RIGHT ) )
+    else if ( m_keyRightHeld )
         moveDir = +1;
 
     if ( moveDir != 0 )
@@ -694,9 +696,11 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
     }
 
     const auto& brickList = m_bricks->items();
-    if ( isRunning() && !m_isRoundCompleted )
+    // Rebuild the physics mirror only after a level load or brick damage (not on every 120 Hz tick).
+    if ( isRunning() && !m_isRoundCompleted && ( m_physBricksDirty || m_physBricks.size() != brickList.size() ) )
     {
         syncPhysBricksFromBricks();
+        m_physBricksDirty = false;
     }
 
     // Snapshot previous authoritative physics state before advancing this fixed tick
@@ -746,7 +750,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
             const unsigned int scoreMult = m_protocols.scoreMultiplier();
             const bool pierceActive = m_protocols.isPierceActive();
             unsigned int curatorBricksDestroyed = 0u;
-            std::vector<bool> lostFlags( m_balls.size(), false );
+            m_lostFlags.assign( m_balls.size(), 0u );
 
             for ( std::size_t ballIdx = 0u; ballIdx < m_balls.size(); ++ballIdx )
             {
@@ -859,6 +863,8 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
 
                 if ( !ev.hitBricks.empty() )
                 {
+                    // stepBall() already mirrored direct hits into m_physBricks; resync next tick.
+                    m_physBricksDirty = true;
                     m_robotDryBounces = 0;
                     unsigned int emBoostCount = 0u;
                     unsigned int directDestroyed = 0u;
@@ -1009,7 +1015,9 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                         {
                             hitThreshold = true;
                             hitMax = true;
+                            // Immediate resync: later balls in this tick must not bounce off detonated bricks.
                             syncPhysBricksFromBricks();
+                            m_physBricksDirty = false;
                         }
                     }
 
@@ -1030,7 +1038,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                 }
 
                 if ( ev.ballLost )
-                    lostFlags[ ballIdx ] = true;
+                    m_lostFlags[ ballIdx ] = 1u;
             }
 
             stepCuratorCounters( dtSec, curatorBricksDestroyed );
@@ -1068,7 +1076,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                 // Prune balls that fell below the chamber floor
                 for ( std::size_t i = m_balls.size(); i > 0u; --i )
                 {
-                    if ( lostFlags[ i - 1u ] )
+                    if ( m_lostFlags[ i - 1u ] != 0u )
                         m_balls.erase( m_balls.begin() + static_cast<std::ptrdiff_t>( i - 1u ) );
                 }
 

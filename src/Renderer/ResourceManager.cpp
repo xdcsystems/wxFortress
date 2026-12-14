@@ -36,8 +36,17 @@ bool ResourceManager::LoadResources()
 
 shaderPtr ResourceManager::LoadShader( const std::string& vShaderName, const std::string& fShaderName, const std::string& gShaderName, const std::string& name )
 {
-    s_shaders[ name ] = LoadShader( vShaderName, fShaderName, gShaderName );
-    return s_shaders[ name ];
+    // Load first; a replaced program is deleted only when no one else still holds it (a live
+    // shared_ptr holder must never draw with a deleted GL name).
+    shaderPtr fresh = LoadShader( vShaderName, fShaderName, gShaderName );
+    shaderPtr& slot = s_shaders[ name ];
+    if ( slot && slot->ID != 0 && ( !fresh || slot->ID != fresh->ID ) && slot.use_count() == 1 )
+    {
+        GL_CHECK( glDeleteProgram( slot->ID ) );
+        slot->ID = 0;
+    }
+    slot = fresh;
+    return slot;
 }
 
 shaderPtr ResourceManager::GetShader( const std::string& name )
@@ -48,8 +57,16 @@ shaderPtr ResourceManager::GetShader( const std::string& name )
 
 texture2DPtr ResourceManager::LoadTexture( const std::string& name, const std::string& textureName )
 {
-    s_textures[ textureName ] = LoadTexture( name );
-    return s_textures[ textureName ];
+    // Same replacement rule as LoadShader(): never delete a texture still held elsewhere.
+    texture2DPtr fresh = LoadTexture( name );
+    texture2DPtr& slot = s_textures[ textureName ];
+    if ( slot && slot->ID != 0 && ( !fresh || slot->ID != fresh->ID ) && slot.use_count() == 1 )
+    {
+        GL_CHECK( glDeleteTextures( 1, &slot->ID ) );
+        slot->ID = 0;
+    }
+    slot = fresh;
+    return slot;
 }
 
 texture2DPtr ResourceManager::GetTexture( const std::string& name )

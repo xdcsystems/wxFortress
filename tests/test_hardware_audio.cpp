@@ -265,3 +265,68 @@ TEST( MusicGainTest, NonFiniteVoiceDuckNeverTrapsTransitioning )
         EXPECT_FALSE( MusicGain::isMusicGainTransitioning( st, cfg ) );
     }
 }
+
+TEST( MusicGainTest, NonFiniteTempDuckIsSanitizedAndNeverSticks )
+{
+    const MusicGain::MusicGainConfig cfg {};
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+
+    // NaN / +Inf / -Inf duck timers are reset to 0 by the next gain step and the music recovers.
+    for ( const double bad : { nan, inf, -inf } )
+    {
+        MusicGain::MusicGainState st {};
+        st.tempDuckRemaining = bad;
+        st.voiceDuckRemaining = bad;
+        st.currentGain = cfg.duckedGain;
+        MusicGain::stepMusicGain( st, 0.1, cfg );
+        EXPECT_DOUBLE_EQ( st.tempDuckRemaining, 0.0 );
+        EXPECT_DOUBLE_EQ( st.voiceDuckRemaining, 0.0 );
+        for ( int i = 0; i < 10; ++i )
+            MusicGain::stepMusicGain( st, 0.1, cfg );
+        EXPECT_FLOAT_EQ( st.currentGain, cfg.normalGain );
+        EXPECT_FALSE( MusicGain::isMusicGainTransitioning( st, cfg ) );
+    }
+
+    // stepDuckTimers() sanitizes even with an invalid dt (nothing else to step).
+    MusicGain::MusicGainState st {};
+    st.tempDuckRemaining = nan;
+    st.voiceDuckRemaining = inf;
+    MusicGain::stepDuckTimers( st, nan, cfg );
+    EXPECT_DOUBLE_EQ( st.tempDuckRemaining, 0.0 );
+    EXPECT_DOUBLE_EQ( st.voiceDuckRemaining, 0.0 );
+}
+
+TEST( MusicGainTest, DuckTimersDecayWhileMusicIsStopped )
+{
+    // SoundManager::updateMusic() steps only the duck timers while no track plays: a siren duck
+    // started right before stopMusic() must not make the next track start ducked.
+    const MusicGain::MusicGainConfig cfg {};
+    MusicGain::MusicGainState st {};
+    st.tempDuckRemaining = 0.25;
+    st.voiceDuckRemaining = 0.15;
+    const float gainBefore = st.currentGain;
+
+    MusicGain::stepDuckTimers( st, 0.1, cfg );
+    EXPECT_NEAR( st.tempDuckRemaining, 0.15, 1e-9 );
+    EXPECT_NEAR( st.voiceDuckRemaining, 0.05, 1e-9 );
+    EXPECT_FLOAT_EQ( st.currentGain, gainBefore ); // no gain stepping without music
+
+    // dt is clamped to maxDtSec like the gain step.
+    MusicGain::stepDuckTimers( st, 5.0, cfg );
+    EXPECT_NEAR( st.tempDuckRemaining, 0.05, 1e-9 );
+    EXPECT_DOUBLE_EQ( st.voiceDuckRemaining, 0.0 );
+
+    MusicGain::stepDuckTimers( st, 0.1, cfg );
+    EXPECT_DOUBLE_EQ( st.tempDuckRemaining, 0.0 );
+    EXPECT_DOUBLE_EQ( st.voiceDuckRemaining, 0.0 );
+
+    // Next track: the target gain is the normal gain, not the ducked one.
+    EXPECT_FLOAT_EQ( MusicGain::computeTargetMusicGain( st, cfg ), cfg.normalGain );
+
+    // Invalid dt leaves finite timers untouched.
+    st.tempDuckRemaining = 0.3;
+    MusicGain::stepDuckTimers( st, -0.1, cfg );
+    MusicGain::stepDuckTimers( st, 0.0, cfg );
+    EXPECT_DOUBLE_EQ( st.tempDuckRemaining, 0.3 );
+}

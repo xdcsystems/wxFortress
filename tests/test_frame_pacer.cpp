@@ -153,6 +153,84 @@ TEST( FramePacerTest, SyncHysteresisPreventsFlipFlop )
     EXPECT_EQ( st.fastSyncStreak, 0 );
 }
 
+TEST( FramePacerTest, HighRefreshLowWaitDwmFlushHoldsExternalPacing )
+{
+    // 144 Hz: a working DwmFlush() waits well under the 2 ms threshold, but the whole frame spans
+    // ~one refresh period, so external pacing must be held indefinitely.
+    FramePacing::State st {};
+    FramePacing::setNominalPeriodSec( st, 1.0 / 144.0 );
+    st.paceExternally = true;
+
+    for ( int i = 0; i < 50; ++i )
+    {
+        FramePacing::recordSyncDuration( st, true, 0.8, FramePacing::Config {}, 6.94 );
+        EXPECT_TRUE( st.paceExternally ) << "frame " << i;
+        EXPECT_EQ( st.fastSyncStreak, 0 );
+    }
+
+    // The same holds for a heavy 60 Hz frame (> 14.7 ms of work, then a short flush).
+    FramePacing::State st60 {};
+    st60.paceExternally = true;
+    for ( int i = 0; i < 20; ++i )
+        FramePacing::recordSyncDuration( st60, true, 0.5, FramePacing::Config {}, 16.67 );
+    EXPECT_TRUE( st60.paceExternally );
+
+    // A failed sync never holds external pacing, whatever the frame duration.
+    for ( int i = 0; i < 5; ++i )
+        FramePacing::recordSyncDuration( st, false, 0.8, FramePacing::Config {}, 6.94 );
+    EXPECT_FALSE( st.paceExternally );
+}
+
+TEST( FramePacerTest, UnpacedFastPresentFallsBackAfterFiveFrames )
+{
+    // VSync is not blocking at all: 0.2 ms present in a 1.5 ms frame on a 144 Hz display.
+    FramePacing::State st {};
+    FramePacing::setNominalPeriodSec( st, 1.0 / 144.0 );
+    st.paceExternally = true;
+
+    for ( int i = 1; i <= 4; ++i )
+    {
+        FramePacing::recordSyncDuration( st, true, 0.2, FramePacing::Config {}, 1.5 );
+        EXPECT_TRUE( st.paceExternally );
+        EXPECT_EQ( st.fastSyncStreak, i );
+    }
+    FramePacing::recordSyncDuration( st, true, 0.2, FramePacing::Config {}, 1.5 );
+    EXPECT_FALSE( st.paceExternally );
+
+    // Non-finite frame durations never hold external pacing either.
+    FramePacing::State stNan {};
+    stNan.paceExternally = true;
+    for ( int i = 0; i < 5; ++i )
+        FramePacing::recordSyncDuration( stNan, true, 0.2, FramePacing::Config {}, std::numeric_limits<double>::quiet_NaN() );
+    EXPECT_FALSE( stNan.paceExternally );
+
+    // The legacy 3-argument form (no frame duration) keeps its previous behaviour.
+    FramePacing::State stLegacy {};
+    stLegacy.paceExternally = true;
+    for ( int i = 0; i < 5; ++i )
+        FramePacing::recordSyncDuration( stLegacy, true, 0.2 );
+    EXPECT_FALSE( stLegacy.paceExternally );
+}
+
+TEST( FramePacerTest, FrameDurationAloneNeverEntersExternalPacing )
+{
+    // Software pacing (VSync disabled in the driver): frames are paced to 16.67 ms by sleeping,
+    // the present itself returns at once. That must never flip paceExternally back to true.
+    FramePacing::State st {};
+    st.paceExternally = false;
+    for ( int i = 0; i < 30; ++i )
+    {
+        FramePacing::recordSyncDuration( st, true, 0.2, FramePacing::Config {}, 16.67 );
+        EXPECT_FALSE( st.paceExternally ) << "frame " << i;
+    }
+    EXPECT_GE( st.fastSyncStreak, 5 );
+
+    // Only a genuinely blocking present (>= 2 ms) re-enters external pacing.
+    FramePacing::recordSyncDuration( st, true, 2.5, FramePacing::Config {}, 16.67 );
+    EXPECT_TRUE( st.paceExternally );
+    EXPECT_EQ( st.fastSyncStreak, 0 );
+}
+
 TEST( FramePacerTest, SoftwareFallbackPacesAtTrueRefreshAndSleepsBounded )
 {
     FramePacing::State st {};

@@ -601,21 +601,30 @@ namespace BioCurator
             return a;
         }
 
+        // The heavy consolidateStep() is skipped while the watchdog reports CPU overload (Cooldown /
+        // Disabled); the learned state is still saved on request. A numerical fault blocks both.
+        // Returns true when the requested work (consolidation and / or save) was done.
         bool consolidate( bool saveAfter )
         {
             if ( !brain || numericalFault )
                 return false;
-            brain->consolidateStep( kConsolidationBioMs );
-            obsConsolidations.fetch_add( 1u, std::memory_order_acq_rel );
+            const WatchdogTier tierNow = watchdog.tier();
+            const bool overloaded = ( tierNow == WatchdogTier::Cooldown || tierNow == WatchdogTier::Disabled );
+            if ( !overloaded )
+            {
+                brain->consolidateStep( kConsolidationBioMs );
+                obsConsolidations.fetch_add( 1u, std::memory_order_acq_rel );
+            }
             if ( !saveAfter || cfg.brainPath.empty() )
-                return true;
+                return !overloaded;
             if ( !brain->saveAtomic( cfg.brainPath ) )
                 return false;
             obsSaves.fetch_add( 1u, std::memory_order_acq_rel );
             return true;
         }
 
-        // Final consolidation + save on shutdown (never for an untouched or faulted brain).
+        // Final consolidation + save on shutdown (never for an untouched or faulted brain). Under CPU
+        // overload the consolidation is skipped but the session's learning is still saved.
         void shutdown() noexcept
         {
             if ( shutdownDone )
@@ -736,12 +745,16 @@ namespace BioCurator
                 m_impl = std::make_unique<Impl>();
             m_impl->cfg = cfg;
             Impl* const im = m_impl.get();
-            im->worker = std::thread( [ im ] { im->workerMain(); } );
+            // Published before the worker exists, so the game thread never sees a live worker as
+            // stopped (requestConsolidation() / isRunning() right after start()).
             im->running.store( true, std::memory_order_release );
+            im->worker = std::thread( [ im ] { im->workerMain(); } );
             return true;
         }
         catch ( const std::exception& )
         {
+            if ( m_impl )
+                m_impl->running.store( false, std::memory_order_release );
             m_impl.reset();
             return false;
         }

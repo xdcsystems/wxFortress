@@ -8,8 +8,10 @@
 // I/O, pollAdvice() returns active == false).
 //
 // Threading model (when enabled):
-//   * The game thread (120 Hz) calls publishInput(), raiseFlags(), pollAdvice() and
-//     requestConsolidation(). All of them are wait-free on the hot path.
+//   * The game thread (120 Hz) calls publishInput(), raiseFlags() and pollAdvice(), which are
+//     wait-free, and requestConsolidation(), which briefly acquires the worker's condition-variable
+//     mutex to post the command (tick() and consolidate() run on the worker outside that lock, so
+//     the hold time is a few instructions, never a brain step).
 //   * One worker thread exclusively owns BioCore::BioCuratorBrain and ticks it at 5 Hz.
 //   * Game -> worker: 3-slot triple buffer of InputSnapshot + an OR-accumulated flag word, so
 //     one-shot events (REWARD / PUNISH / STAGE_CLEARED / LIFE_LOST) are never lost.
@@ -259,17 +261,22 @@ namespace BioCurator
             bool start( const BridgeConfig& cfg );
 
             // Idempotent. Wakes the worker immediately, runs one final consolidation + save
-            // (only if ticks ran, no numerical fault is latched and a path is set) and joins.
+            // (only if ticks ran, no numerical fault is latched and a path is set; under CPU
+            // overload the consolidation is skipped but the save still runs) and joins.
             void stop() noexcept;
 
             bool isRunning() const noexcept;
 
-            // ---- Game thread (wait-free) ------------------------------------------------------
+            // ---- Game thread ------------------------------------------------------------------
+            // Wait-free.
             void publishInput( const InputSnapshot& in ) noexcept;
             void raiseFlags( uint8_t flags ) noexcept;
-            // Latest advice (single consumer: the game thread).
+            // Latest advice (single consumer: the game thread). Wait-free.
             CuratorAdvice pollAdvice() noexcept;
-            // Consolidation (and an atomic save) on the worker at its next wake-up.
+            // Consolidation (and an atomic save) on the worker at its next wake-up. Not wait-free:
+            // briefly acquires the worker CV mutex to post the command (the worker never holds it
+            // across tick() / consolidate()). Consolidation is skipped under CPU overload
+            // (Cooldown / Disabled); the save still runs.
             void requestConsolidation( bool saveAfter ) noexcept;
 
             // ---- Observation (any thread) -----------------------------------------------------

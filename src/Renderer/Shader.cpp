@@ -7,6 +7,8 @@
     #include <wx/wx.h>
 #endif
 
+#include <string_view>
+
 #include <GL/glew.h>
 #include <glm/gtc/type_ptr.hpp>
 
@@ -26,13 +28,16 @@ int Shader::getUniformLocation( const char* name )
     if ( ID == 0 || name == nullptr )
         return -1;
 
-    const auto it = m_uniformCache.find( name );
-    if ( it != m_uniformCache.end() )
-        return it->second;
+    const std::string_view key( name );
+    for ( const auto& entry : m_uniformCache )
+    {
+        if ( std::string_view( entry.first ) == key )
+            return entry.second;
+    }
 
     int loc = -1;
     GL_CHECK( loc = glGetUniformLocation( ID, name ) );
-    m_uniformCache.emplace( name, loc );
+    m_uniformCache.emplace_back( std::string( key ), loc );
     return loc;
 }
 

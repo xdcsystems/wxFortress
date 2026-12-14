@@ -30,7 +30,6 @@ DEFINE_LOCAL_EVENT_TYPE( wxEVT_CHAR_SHOW )
 
 TextRenderer::TextRenderer( wxWindow* parent )
   : m_parent( parent )
-  , m_eventCharShow( wxEVT_CHAR_SHOW )
 {
     m_shader = ResourceManager::LoadShader(
         "resources/shaders/Text.vs",
@@ -420,8 +419,11 @@ void TextRenderer::renderFinishMessage()
     constexpr glm::vec2 charSize = { 11.f, 15.25f };
     const glm::vec2 beginPos = { 35.f, m_startLinePosition };
 
+    if ( m_message.empty() )
+        return;
+
     unsigned short countRow = 0;
-    for ( ; countRow < m_row; ++countRow )
+    for ( ; countRow < m_row && countRow < m_message.size(); ++countRow )
         print( m_message[ countRow ], { beginPos.x, beginPos.y - lineHeight * static_cast<float>( countRow ) }, charSize );
 
     if ( m_row >= m_message.size() || m_delay == 500 )
@@ -430,8 +432,12 @@ void TextRenderer::renderFinishMessage()
         if ( elapsedTime < 500 )
             return;
 
-        countRow -= 1;
-        print( "\x60", { beginPos.x + static_cast<float>( m_message[ countRow ].length() ) * charSize.x, beginPos.y - lineHeight * static_cast<float>( countRow ) }, charSize );
+        // Blinking cursor after the last printed row (none while row 0 is still unprinted).
+        if ( countRow > 0 )
+        {
+            --countRow;
+            print( "\x60", { beginPos.x + static_cast<float>( m_message[ countRow ].length() ) * charSize.x, beginPos.y - lineHeight * static_cast<float>( countRow ) }, charSize );
+        }
 
         if ( elapsedTime >= 1000 )
         {
@@ -448,8 +454,9 @@ void TextRenderer::renderFinishMessage()
     {
         m_timer->stop();
 
+        // Queued (not processed synchronously) so the char sound never runs inside the GL frame.
         if ( m_col++ && m_parent )
-            m_parent->ProcessWindowEvent( m_eventCharShow );
+            m_parent->GetEventHandler()->QueueEvent( new wxCommandEvent( wxEVT_CHAR_SHOW ) );
 
         if ( m_col < m_message[ m_row ].length() )
         {
@@ -458,12 +465,12 @@ void TextRenderer::renderFinishMessage()
         }
 
         m_col = 0;
+        // The next row is drawn on the next frame (no recursive call: no double alpha overdraw).
         if ( ++m_row < m_message.size() )
         {
-            if ( m_message[ m_row - 1 ].back() == '.' || m_message[ m_row - 1 ].back() == '\"' )
+            if ( !m_message[ m_row - 1 ].empty() &&
+                 ( m_message[ m_row - 1 ].back() == '.' || m_message[ m_row - 1 ].back() == '\"' ) )
                 m_delay = 500;
-
-            renderFinishMessage();
         }
 
         m_timer->start();
