@@ -13,8 +13,9 @@ Checks:
      bans, include order, no else-if, no struct / class / union body in external/BioCore/src/*.cpp.
   3. CMake: no fast-math flags (floating-point determinism).
   4. LF line endings and no UTF-8 BOM on the tooling configs, scripts/*.py, src/, external/BioCore/
-     and tests/. For files tracked by Git the line endings are read from the index, so a Windows
-     checkout with core.autocrlf gives the same result as Linux CI.
+     and tests/ (text files tracked by Git, or untracked and not ignored). For tracked files the
+     line endings are read from the index, so a Windows checkout with core.autocrlf gives the
+     same result as Linux CI.
   5. Public hygiene: no hardcoded local user directories or RFC1918 LAN addresses in first-party
      configs, scripts and sources (tracked, or untracked and not ignored).
 
@@ -206,26 +207,51 @@ def check_fast_math(hits):
                     hits.append(f"{rel(p)}:{idx}: fast-math flag: {line.strip()}")
 
 
-def eol_targets():
-    targets = [ROOT / name for name in EOL_FILES]
-    targets += sorted((ROOT / "scripts").glob("*.py"))
-    for root in EOL_DIRS:
-        targets += [p for p in files(root) if not is_audiofile(p)]
-    return [p for p in targets if p.is_file()]
+def untracked_files():
+    """Untracked, not ignored paths (POSIX, repository-relative); empty when git is unavailable."""
+    out = git("ls-files", "--others", "--exclude-standard", "-z") or b""
+    return {n for n in out.decode("utf-8", errors="replace").split("\0") if n}
+
+
+def is_eol_target(name):
+    if name in EOL_FILES:
+        return True
+    if name.startswith("scripts/") and name.count("/") == 1 and name.endswith(".py"):
+        return True
+    return name.startswith(tuple(root + "/" for root in EOL_DIRS)) and not name.startswith("/".join(AUDIOFILE) + "/")
+
+
+def eol_targets(tracked):
+    """Text files under the LF / no-BOM rule: tracked or untracked-not-ignored when git is available,
+    so stray local build outputs never take part; binary files (index -text / NUL bytes) are skipped."""
+    if tracked is not None:
+        names = set(tracked) | untracked_files()
+    else:
+        names = {rel(p) for p in [ROOT / n for n in EOL_FILES] + list((ROOT / "scripts").glob("*.py")) if p.is_file()}
+        names |= {rel(p) for root in EOL_DIRS for p in files(root)}
+    for name in sorted(names):
+        p = ROOT / name
+        if not is_eol_target(name) or not p.is_file():
+            continue
+        index_eol = tracked.get(name) if tracked is not None else None
+        if index_eol == "i/-text":
+            continue
+        data = p.read_bytes()
+        if not index_eol and b"\0" in data:
+            continue
+        yield name, index_eol, data
 
 
 def check_eol(hits, tracked):
     """4. LF-only line endings (index content for tracked files) and no UTF-8 BOM."""
-    for p in eol_targets():
-        data = p.read_bytes()
+    for name, index_eol, data in eol_targets(tracked):
         if data.startswith(UTF8_BOM):
-            hits.append(f"{rel(p)}: UTF-8 BOM")
-        index_eol = tracked.get(rel(p)) if tracked is not None else None
+            hits.append(f"{name}: UTF-8 BOM")
         if index_eol:
             if index_eol in ("i/crlf", "i/mixed"):
-                hits.append(f"{rel(p)}: CRLF line endings in the Git index ({index_eol})")
+                hits.append(f"{name}: CRLF line endings in the Git index ({index_eol})")
         elif b"\r" in data:
-            hits.append(f"{rel(p)}: CR line endings")
+            hits.append(f"{name}: CR line endings")
 
 
 def hygiene_line(hits, where, line):
@@ -239,8 +265,7 @@ def hygiene_line(hits, where, line):
 def check_hygiene(hits, tracked):
     """5. Public hygiene over first-party configs, scripts and sources (tracked or not ignored)."""
     if tracked is not None:
-        others = git("ls-files", "--others", "--exclude-standard", "-z") or b""
-        names = sorted(set(tracked) | {n for n in others.decode("utf-8", errors="replace").split("\0") if n})
+        names = sorted(set(tracked) | untracked_files())
     else:
         names = sorted({rel(p) for prefix in HYGIENE_PREFIXES for p in files(prefix.rstrip("/"))})
     for name in names:
@@ -258,7 +283,12 @@ def check_hygiene(hits, tracked):
 
 def check_hygiene_diff(hits, ref):
     """5 (--diff). Public hygiene over every line added since REF (any tracked file)."""
-    out = git("diff", "--unified=0", "--no-color", "--no-ext-diff", ref, "--")
+    # Explicit prefixes and unquoted paths: diff.noprefix / diff.mnemonicPrefix / core.quotePath
+    # must not turn every file into an unparsed (silently skipped) header.
+    out = git(
+        "-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--src-prefix=a/", "--dst-prefix=b/", ref, "--",
+    )
     if out is None:
         hits.append(f"--diff: cannot diff against '{ref}' (unknown revision or git unavailable)")
         return
@@ -266,7 +296,10 @@ def check_hygiene_diff(hits, ref):
     hunk = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
     for line in out.decode("utf-8", errors="replace").splitlines():
         if line.startswith("+++ "):
-            name = line[6:] if line.startswith("+++ b/") else None
+            header = line[4:]
+            if header.startswith('"') and header.endswith('"'):
+                header = header[1:-1]
+            name = header[2:] if header.startswith("b/") else None
             continue
         m = hunk.match(line)
         if m:
@@ -292,7 +325,7 @@ def main():
     check_biocore(hits)
     check_fast_math(hits)
     check_eol(hits, tracked)
-    if args.diff:
+    if args.diff is not None:
         check_hygiene_diff(hits, args.diff)
     else:
         check_hygiene(hits, tracked)

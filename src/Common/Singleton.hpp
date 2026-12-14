@@ -13,10 +13,14 @@ class Singleton
         Singleton& operator=( Singleton&& ) = delete;
 
     protected:
-        Singleton() = default;
-        ~Singleton() = default;
         struct token
         {};
+
+    private:
+        // Only T (the CRTP-derived class) may construct / destroy its base.
+        friend T;
+        Singleton() = default;
+        ~Singleton() = default;
 };
 
 template <typename T>

@@ -2,7 +2,7 @@
 
 #include <chrono>
 
-constexpr int64_t operator"" _i64 ( unsigned long long int n ) noexcept
+constexpr int64_t operator""_i64 ( unsigned long long int n ) noexcept
 {
     return static_cast<int64_t>( n );
 }

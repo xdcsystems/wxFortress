@@ -2,10 +2,12 @@
 # which keeps its own configuration (InheritParentConfig: false there as well).
 # Exclusions beyond the BioCore set:
 #   -performance-no-int-to-ptr: glVertexAttribPointer takes VBO byte offsets as pointers.
+#   -clang-diagnostic-cast-function-type-mismatch: wxWidgets 3.2.2 EVT_* macro casts (wx/event.h:138).
 InheritParentConfig: false
 Checks: >
   -*,
   clang-diagnostic-*,
+  -clang-diagnostic-cast-function-type-mismatch,
   clang-analyzer-*,
   -clang-analyzer-cplusplus.NewDeleteLeaks,
   bugprone-*,
@@ -30,7 +32,7 @@ WarningsAsErrors: '*'
 CheckOptions:
   # A deliberately empty catch must say so in its comment ("Intentionally empty: <reason>").
   bugprone-empty-catch.IgnoreCatchWithKeywords: '@TODO;@FIXME;Intentionally empty'
-# Headers directly in src/ or in one of its first-level module folders. clang-tidy uses POSIX ERE
-# (no lookahead), so src/Sounds/AudioFile/ (vendored) is excluded by depth, and vendored trees
-# (external/*) never match.
-HeaderFilterRegex: 'src/((Common|ControlPanel|Renderer|Shapes|Sounds|Video)/)?[^/]+$'
+# Headers directly in src/ or in one of its first-level module folders ('/' or '\' separators for
+# Windows). clang-tidy uses POSIX ERE (no lookahead), so src/Sounds/AudioFile/ (vendored) is
+# excluded by depth, and vendored trees (external/*) never match.
+HeaderFilterRegex: 'src[/\\]((Common|ControlPanel|Renderer|Shapes|Sounds|Video)[/\\])?[^/\\]+$'
