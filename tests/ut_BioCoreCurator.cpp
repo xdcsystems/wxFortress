@@ -10,6 +10,7 @@
 #include <limits>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -333,6 +334,7 @@ TEST(BioCuratorBridge, Modulators_BoundedAndNeutralFallback) {
     EXPECT_EQ(off.robotTactic, RobotTacticHint::Hold);
     EXPECT_EQ(off.stagePressureBias, 0.0f);
     EXPECT_FALSE(off.triggerSlowMoSalience);
+    EXPECT_FLOAT_EQ(off.ballSpeedScale, 1.0f);
 
     // 1. AiProtocols.
     for (const std::size_t balls : {std::size_t{1}, std::size_t{2}, AiProtocols::kMaxBalls}) {
@@ -457,6 +459,230 @@ TEST(BioCuratorBridge, Modulators_BoundedAndNeutralFallback) {
     Phys::updateRobotPaddle(p2, ball, bricks, 1.0f / 120.0f, cfg, 0, true, 0.0f, -1.0f);
     EXPECT_EQ(p1.box.x, p2.box.x);
     EXPECT_EQ(p1.speed, p2.speed);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Bio-AI Flow-State ball speed scale: bounded, neutral whenever the advice is inactive.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, BallSpeedScale_BoundedAndInactiveNeutral) {
+    static_assert(std::is_trivially_copyable_v<CuratorAdvice>, "CuratorAdvice must stay trivially copyable");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // Pure target: neutral inputs give exactly 1, every input combination stays in bounds.
+    EXPECT_FLOAT_EQ(computeTargetBallSpeedScale(0.0f, 0, 0.5f, 0.5f, 0.0f), 1.0f);
+    EXPECT_FLOAT_EQ(computeTargetBallSpeedScale(nan, 0, nan, nan, nan), 1.0f);
+    EXPECT_FLOAT_EQ(computeTargetBallSpeedScale(1.0f, 1, 1.0f, 0.0f, 0.0f), kBallSpeedScaleMax);
+    EXPECT_FLOAT_EQ(computeTargetBallSpeedScale(-1.0f, -1, 0.0f, 1.0f, 1.0f), kBallSpeedScaleMin);
+    EXPECT_FLOAT_EQ(computeTargetBallSpeedScale(0.0f, 0, 0.5f, 0.5f, 1.0f), kBallSpeedScaleMin);   // 0.74 -> floor
+    const float values[] = {-inf, -5.0f, -1.0f, -0.4f, 0.0f, 0.3f, 0.5f, 1.0f, 7.0f, inf, nan};
+    for (const float p : values) {
+        for (const int vote : {-9, -1, 0, 1, 9}) {
+            for (const float da : values) {
+                for (const float ecb : values) {
+                    for (const float relief : values) {
+                        const float v = computeTargetBallSpeedScale(p, vote, da, ecb, relief);
+                        ASSERT_TRUE(std::isfinite(v));
+                        ASSERT_GE(v, kBallSpeedScaleMin);
+                        ASSERT_LE(v, kBallSpeedScaleMax);
+                    }
+                }
+            }
+        }
+    }
+
+    // Active advice stays in bounds; Cooldown (NaN observation fault) publishes exactly 1.
+    BioCuratorBridge b;
+    ASSERT_TRUE(b.openForTest(BridgeConfig{}));
+    InputSnapshot in = calmInput();
+    for (int i = 0; i < 10; ++i) {
+        const CuratorAdvice a = b.stepForTest(in, 20.0);
+        ASSERT_TRUE(a.active);
+        EXPECT_GE(a.ballSpeedScale, kBallSpeedScaleMin);
+        EXPECT_LE(a.ballSpeedScale, kBallSpeedScaleMax);
+    }
+    InputSnapshot bad = in;
+    bad.brickBreakRate = std::numeric_limits<double>::quiet_NaN();
+    CuratorAdvice a = b.stepForTest(bad, 20.0);
+    EXPECT_FALSE(a.active);
+    EXPECT_EQ(a.tier, WatchdogTier::Cooldown);
+    EXPECT_FLOAT_EQ(a.ballSpeedScale, 1.0f);
+    a = b.stepForTest(in, 20.0);   // still cooling down
+    EXPECT_FLOAT_EQ(a.ballSpeedScale, 1.0f);
+    // After the cooldown the speed control restarts from neutral (no stale latch).
+    a = b.stepForTest(in, kCooldownMs);
+    ASSERT_TRUE(a.active);
+    EXPECT_EQ(b.struggleReliefForTest(), 0.0f);
+    EXPECT_NEAR(a.ballSpeedScale, 1.0f, 0.05f);
+
+    // Disabled: a repeated numerical fault latches the bridge off; the advice stays neutral.
+    b.injectConservationFaultForTest(1e-6);
+    a = b.stepForTest(in, 20.0);
+    EXPECT_FALSE(a.active);
+    EXPECT_FLOAT_EQ(a.ballSpeedScale, 1.0f);
+    a = b.stepForTest(in, kCooldownMs);
+    b.injectConservationFaultForTest(1e-6);
+    a = b.stepForTest(in, 20.0);
+    EXPECT_FALSE(a.active);
+    EXPECT_FLOAT_EQ(a.ballSpeedScale, 1.0f);
+
+    // A bridge that was never opened (and the stub build) is neutral as well.
+    BioCuratorBridge idle;
+    EXPECT_FLOAT_EQ(idle.pollAdvice().ballSpeedScale, 1.0f);
+    EXPECT_FLOAT_EQ(idle.stepForTest(in, 20.0).ballSpeedScale, 1.0f);
+}
+
+// ------------------------------------------------------------------------------------------------
+// The life-lost relief latch is held through pause / countdown ticks (no fresh input) and decays
+// only during active play, where rewards then bring the speed back up smoothly.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, BallSpeedScale_LifeLostReliefSurvivesPauseAndRecovers) {
+    BioCuratorBridge b;
+    ASSERT_TRUE(b.openForTest(BridgeConfig{}));
+    InputSnapshot in = calmInput();
+    CuratorAdvice a{};
+    for (int i = 0; i < 5; ++i) a = b.stepForTest(in, 20.0);
+    ASSERT_TRUE(a.active);
+    const float before = a.ballSpeedScale;
+
+    // Three breaches in a row (Life 1 -> 3 on a hard bunker): the latch saturates.
+    InputSnapshot breach = in;
+    breach.breachImpulse = 1.0;
+    breach.flags = CURATOR_FLAG_LIFE_LOST | CURATOR_FLAG_PUNISH;
+    for (int i = 0; i < 3; ++i) a = b.stepForTest(breach, 20.0, false);
+    EXPECT_FLOAT_EQ(b.struggleReliefForTest(), 1.0f);
+
+    // 20 idle ticks (4 s of NEWROUND / countdown, no fresh snapshot): relief does not decay.
+    for (int i = 0; i < 20; ++i) {
+        a = b.stepForTest(in, 20.0, false);
+        ASSERT_TRUE(a.active);
+        EXPECT_FLOAT_EQ(b.struggleReliefForTest(), 1.0f);
+    }
+    EXPECT_LT(a.ballSpeedScale, 0.90f);
+    EXPECT_LT(a.ballSpeedScale, before);
+    const float relieved = a.ballSpeedScale;
+
+    // Active play with rewards: relief decays monotonically, the scale recovers smoothly.
+    InputSnapshot good = in;
+    good.flags = CURATOR_FLAG_REWARD;
+    float prevRelief = b.struggleReliefForTest();
+    float prevScale = relieved;
+    for (int i = 0; i < 40; ++i) {
+        a = b.stepForTest((i % 5 == 0) ? good : in, 20.0, true);
+        ASSERT_TRUE(a.active);
+        const float relief = b.struggleReliefForTest();
+        EXPECT_LE(relief, prevRelief);
+        // Bounded per-tick change: the EMA never jumps (upward alpha ~0.15 per 200 ms).
+        EXPECT_LE(std::fabs(a.ballSpeedScale - prevScale), 0.16f * (kBallSpeedScaleMax - kBallSpeedScaleMin) + 1e-4f);
+        prevRelief = relief;
+        prevScale = a.ballSpeedScale;
+    }
+    EXPECT_LT(b.struggleReliefForTest(), 0.05f);
+    EXPECT_GT(a.ballSpeedScale, relieved + 0.08f);
+
+    // Pure latch rules.
+    EXPECT_FLOAT_EQ(latchStruggleRelief(0.0f, CURATOR_FLAG_LIFE_LOST), 0.45f);
+    EXPECT_FLOAT_EQ(latchStruggleRelief(0.8f, CURATOR_FLAG_LIFE_LOST), 1.0f);
+    EXPECT_FLOAT_EQ(latchStruggleRelief(0.8f, CURATOR_FLAG_REWARD), 0.4f);
+    EXPECT_FLOAT_EQ(latchStruggleRelief(0.8f, CURATOR_FLAG_STAGE_CLEARED), 0.2f);
+    EXPECT_FLOAT_EQ(latchStruggleRelief(std::numeric_limits<float>::quiet_NaN(), 0u), 0.0f);
+    EXPECT_FLOAT_EQ(decayStruggleRelief(0.5f, 0.0), 0.5f);
+    EXPECT_NEAR(decayStruggleRelief(1.0f, 30000.0), std::exp(-1.0f), 1e-6f);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Pause / NEWROUND: the worker re-feeds the last snapshot; its breach and skill-shot impulses must
+// fade on the game's schedule instead of staying at 1.0 while the player waits.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, StaleSnapshotImpulsesFadeWhileWaiting) {
+    InputSnapshot s{};
+    s.breachImpulse = 1.0;
+    s.skillShotImpulse = 1.0;
+    s.brickBreakRate = 4.0;
+    decayStaleImpulses(s, 200.0);
+    EXPECT_NEAR(s.breachImpulse, 1.0 - 0.2 / kBreachImpulseDecaySec, 1e-12);
+    EXPECT_NEAR(s.skillShotImpulse, 1.0 - 0.2 / kSkillShotImpulseDecaySec, 1e-12);
+    EXPECT_DOUBLE_EQ(s.brickBreakRate, 4.0);
+    for (int i = 0; i < 15; ++i) decayStaleImpulses(s, 200.0);  // 3.2 s in total
+    EXPECT_DOUBLE_EQ(s.breachImpulse, 0.0);
+    EXPECT_DOUBLE_EQ(s.skillShotImpulse, 0.0);
+    InputSnapshot bad{};
+    bad.breachImpulse = std::numeric_limits<double>::quiet_NaN();
+    bad.skillShotImpulse = 0.5;
+    decayStaleImpulses(bad, 100.0);
+    EXPECT_DOUBLE_EQ(bad.breachImpulse, 0.0);
+    decayStaleImpulses(bad, std::numeric_limits<double>::quiet_NaN());
+    decayStaleImpulses(bad, -50.0);
+    EXPECT_NEAR(bad.skillShotImpulse, 0.45, 1e-12);
+
+    // Bridge level: a breach snapshot followed by 4 s of stale ticks stays active and keeps the
+    // relief latch frozen (no decay without fresh play) while the held impulses fade.
+    BioCuratorBridge b;
+    ASSERT_TRUE(b.openForTest(BridgeConfig{}));
+    InputSnapshot in = calmInput();
+    for (int i = 0; i < 5; ++i) b.stepForTest(in, 20.0);
+    InputSnapshot breach = in;
+    breach.breachImpulse = 1.0;
+    breach.flags = CURATOR_FLAG_LIFE_LOST | CURATOR_FLAG_PUNISH;
+    CuratorAdvice a = b.stepForTest(breach, 20.0, true);
+    ASSERT_TRUE(a.active);
+    const float latched = b.struggleReliefForTest();
+    EXPECT_NEAR(latched, 0.45f, 0.01f);
+    InputSnapshot idle = breach;  // a caller re-passing the stale breach: only its flags count
+    idle.flags = 0u;
+    for (int i = 0; i < 20; ++i) {
+        a = b.stepForTest(idle, 200.0, false);
+        ASSERT_TRUE(a.active);
+    }
+    EXPECT_FLOAT_EQ(b.struggleReliefForTest(), latched);
+
+}
+
+// ------------------------------------------------------------------------------------------------
+// The asymmetric EMA and the relief decay depend on biological time only: one Nominal 200 ms
+// tick equals four Scaled 50 ms ticks.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, BallSpeedScale_WatchdogScaledTimeInvariance) {
+    for (const float target : {kBallSpeedScaleMin, 0.85f, 1.05f, kBallSpeedScaleMax}) {
+        float nominal = 1.0f;
+        float scaled = 1.0f;
+        for (int tick = 0; tick < 30; ++tick) {
+            nominal = smoothBallSpeedScale(nominal, target, 200.0);
+            for (int q = 0; q < 4; ++q) scaled = smoothBallSpeedScale(scaled, target, 50.0);
+            EXPECT_NEAR(nominal, scaled, 2e-5f) << "target " << target << " tick " << tick;
+        }
+        EXPECT_NEAR(nominal, target, 1e-3f);
+    }
+    // Asymmetry: fast down (alpha ~0.35 per 200 ms), slow up (alpha ~0.15 per 200 ms).
+    EXPECT_NEAR(smoothBallSpeedScale(1.0f, 0.9f, 200.0), 1.0f - 0.1f * (1.0f - std::exp(-200.0f / 460.0f)), 1e-6f);
+    EXPECT_NEAR(smoothBallSpeedScale(0.9f, 1.0f, 200.0), 0.9f + 0.1f * (1.0f - std::exp(-200.0f / 1230.0f)), 1e-6f);
+    EXPECT_NEAR(1.0f - std::exp(-200.0f / 460.0f), 0.35f, 0.01f);
+    EXPECT_NEAR(1.0f - std::exp(-200.0f / 1230.0f), 0.15f, 0.01f);
+    // Guards.
+    EXPECT_FLOAT_EQ(smoothBallSpeedScale(0.9f, 1.0f, 0.0), 0.9f);
+    EXPECT_FLOAT_EQ(smoothBallSpeedScale(std::numeric_limits<float>::quiet_NaN(), 1.0f, 200.0), 1.0f);
+    EXPECT_FLOAT_EQ(smoothBallSpeedScale(1.0f, std::numeric_limits<float>::infinity(), 200.0), 1.0f);
+
+    float r200 = 1.0f;
+    float r50 = 1.0f;
+    for (int i = 0; i < 50; ++i) {
+        r200 = decayStruggleRelief(r200, 200.0);
+        for (int q = 0; q < 4; ++q) r50 = decayStruggleRelief(r50, 50.0);
+    }
+    EXPECT_NEAR(r200, r50, 1e-5f);
+    EXPECT_NEAR(r200, std::exp(-10000.0f / 30000.0f), 1e-4f);
+
+    // Through the bridge: a Scaled tier (bioDurationMs 100 / 50 / 25) still publishes a bounded scale.
+    BioCuratorBridge b;
+    ASSERT_TRUE(b.openForTest(BridgeConfig{}));
+    const InputSnapshot in = calmInput();
+    CuratorAdvice a = b.stepForTest(in, kSingleTickLimitMs + 50.0);   // over budget -> scales down
+    a = b.stepForTest(in, 20.0);
+    ASSERT_TRUE(a.active);
+    EXPECT_EQ(a.tier, WatchdogTier::Scaled);
+    EXPECT_LT(b.bioDurationMs(), 200.0);
+    EXPECT_GE(a.ballSpeedScale, kBallSpeedScaleMin);
+    EXPECT_LE(a.ballSpeedScale, kBallSpeedScaleMax);
 }
 
 // ------------------------------------------------------------------------------------------------

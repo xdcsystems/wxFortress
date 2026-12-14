@@ -8,6 +8,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <random>
 #include <vector>
@@ -27,6 +28,7 @@
 #include "Explosions.h"
 #include "ParticleGenerator.h"
 #include "Renderer/SpriteRenderer.h"
+#include "RobotTactics.hpp"
 #include "ShapesManager.h"
 
 DEFINE_LOCAL_EVENT_TYPE( wxEVT_CURRENT_SCORE_INCREASED )
@@ -47,11 +49,9 @@ namespace
 
     // BioCore Curator observation counters and hint gates.
     constexpr float kCuratorBrickRateTauSec = 2.0f;
-    constexpr float kCuratorSkillShotDecaySec = 2.0f;
-    constexpr float kCuratorBreachDecaySec = 3.0f;
+    constexpr float kCuratorSkillShotDecaySec = static_cast<float>( BioCurator::kSkillShotImpulseDecaySec );
+    constexpr float kCuratorBreachDecaySec = static_cast<float>( BioCurator::kBreachImpulseDecaySec );
     constexpr float kCuratorDryBounceNorm = 5.0f;
-    constexpr unsigned int kCuratorHintDryBounceLimit = 2u;
-    constexpr float kCuratorSkillShotAim = Physics::kRobotAimOffsetMax;
 }
 
 ShapesManager::ShapesManager( wxWindow* parent, const rendererPtr& spriteRenderer )
@@ -76,29 +76,28 @@ ShapesManager::ShapesManager( wxWindow* parent, const rendererPtr& spriteRendere
         m_isRobot = wxGetApp().isRobotRequested();
 }
 
-bool ShapesManager::curatorHintsAllowed() const noexcept
+// Bio-AI flow scale the advice asks for (exactly 1 while the Curator is inactive).
+float ShapesManager::targetBioSpeedScale() const noexcept
 {
-    return m_curatorAdvice.active && !m_protocols.isOverheatActive() && m_robotDryBounces < kCuratorHintDryBounceLimit;
+    return m_curatorAdvice.active ? Physics::sanitizeBioSpeedScale( m_curatorAdvice.ballSpeedScale ) : 1.0f;
 }
 
-float ShapesManager::curatorPreferredRedTargetX() const
+// Derives the flying speed forward from the canonical baseSpeed (LimiterOff boost, then the
+// applied Bio-AI scale) and rescales the live (or Mag-Lock launch) velocity, keeping direction.
+void ShapesManager::applyBallEffectiveSpeed( BallInstance& b ) noexcept
 {
-    // X center of the lowest (nearest to the manipulator) alive RED reactive cell; -1 = none.
-    float bestX = -1.0f;
-    float bestY = 0.0f;
-    for ( const auto& brick : m_bricks->items() )
-    {
-        if ( !brick->isAlive() ||
-             BrickMechanics::roleForType( static_cast<unsigned char>( brick->type() ) ) != BrickMechanics::BrickRole::ReactiveCell )
-            continue;
-        const Physics::Aabb box = brick->bounds();
-        if ( bestX < 0.0f || box.y < bestY )
-        {
-            bestX = box.center().x;
-            bestY = box.y;
-        }
-    }
-    return bestX;
+    if ( !( b.baseSpeed > 0.0f ) || !std::isfinite( b.baseSpeed ) )
+        b.baseSpeed = std::clamp( m_currentBallSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
+    const float eff = Physics::effectiveBallSpeed(
+        b.baseSpeed,
+        m_protocols.isLimiterActive(),
+        m_appliedBioSpeedScale,
+        m_arenaCfg.minSpeed,
+        m_arenaCfg.maxSpeed,
+        AiProtocols::kLimiterMaxSpeed,
+        kInitialBallSpeedPxPerSec );
+    Physics::Vec2& v = b.magLocked ? b.magLaunchVel : b.state.vel;
+    v = Physics::normalizeSafe( v, { 0.35f, 0.93f } ) * eff;
 }
 
 StageDirector::StageProfile ShapesManager::curatorStageProfile() const noexcept
@@ -162,6 +161,10 @@ void ShapesManager::loadLevel( unsigned short level, unsigned short stage )
 void ShapesManager::resetBallSpeed()
 {
     m_currentBallSpeed = kInitialBallSpeedPxPerSec;
+    m_appliedBioSpeedScale = 1.0f;
+    m_curatorBreachImpulse = 0.0f;
+    m_curatorSkillShotImpulse = 0.0f;
+    m_curatorBrickRate = 0.0f;
 }
 
 bool ShapesManager::toggleRobotMode() noexcept
@@ -234,7 +237,12 @@ void ShapesManager::syncPhysBricksFromBricks()
     m_physBricks.reserve( brickList.size() );
     for ( const auto& brick : brickList )
     {
-        m_physBricks.push_back( Physics::BrickItem { brick->bounds(), brick->isAlive(), brick->hp() } );
+        m_physBricks.push_back( Physics::BrickItem {
+            brick->bounds(),
+            brick->isAlive(),
+            brick->hp(),
+            static_cast<unsigned char>( brick->type() )
+        } );
     }
 }
 
@@ -242,6 +250,9 @@ void ShapesManager::activateProtocol( AiProtocols::ProtocolKind kind )
 {
     if ( kind == AiProtocols::ProtocolKind::None )
         return;
+
+    // Entry edge into a risky state (sampled strictly before activation) gates the Curator voice.
+    const bool enteredRisky = AiProtocols::isRiskyProtocol( kind ) && !m_protocols.isRiskyActive();
 
     const StageDirector::StageProfile stageProfile = curatorStageProfile();
     m_protocols.activate( kind, stageProfile.magLockDurationSec );
@@ -269,21 +280,15 @@ void ShapesManager::activateProtocol( AiProtocols::ProtocolKind kind )
             BallInstance inst {};
             inst.state = cloneState;
             inst.prevCenter = cloneState.center;
-            inst.limiterSavedSpeed = m_balls[ srcIdx ].limiterSavedSpeed;
+            inst.baseSpeed = m_balls[ srcIdx ].baseSpeed;
             m_balls.push_back( inst );
         }
     }
     else if ( kind == AiProtocols::ProtocolKind::LimiterOff )
     {
+        // Forward-only: the boost is derived from each canonical baseSpeed (no saved-speed drift).
         for ( auto& b : m_balls )
-        {
-            Physics::Vec2& v = b.magLocked ? b.magLaunchVel : b.state.vel;
-            const float curSpd = Physics::length( v );
-            if ( b.limiterSavedSpeed <= 0.0f )
-                b.limiterSavedSpeed = std::clamp( curSpd, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
-            const float boosted = AiProtocols::applyLimiterBoost( b.limiterSavedSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
-            v = Physics::normalizeSafe( v, { 0.35f, 0.93f } ) * boosted;
-        }
+            applyBallEffectiveSpeed( b );
     }
 
     const glm::vec3 tint = AiProtocols::capsuleTint( kind );
@@ -293,7 +298,7 @@ void ShapesManager::activateProtocol( AiProtocols::ProtocolKind kind )
         14u,
         glm::vec4( tint, 1.0f ) );
 
-    queueCommandEvent( m_eventHandler, wxEVT_PROTOCOL_ACTIVATED, static_cast<int>( kind ) );
+    queueCommandEvent( m_eventHandler, wxEVT_PROTOCOL_ACTIVATED, static_cast<int>( kind ), enteredRisky ? 1L : 0L );
 }
 
 Physics::Aabb ShapesManager::updateBallPosition( const Physics::Aabb& boardBounds, bool syncPrev )
@@ -358,13 +363,6 @@ void ShapesManager::initBallVelocity()
     } while ( angleDeg > static_cast<int>( END_RIGHT_ANGLE ) &&
               angleDeg < static_cast<int>( BEGIN_LEFT_ANGLE ) ); // [30..70] or [110..150]
 
-    const float launchSpeed = std::clamp( m_currentBallSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
-    const float rad = glm::radians( static_cast<float>( angleDeg ) );
-    const Physics::Vec2 vel {
-        launchSpeed * std::cos( rad ),
-        launchSpeed * std::sin( rad )
-    };
-
     if ( m_balls.empty() )
     {
         BallInstance primary {};
@@ -373,7 +371,31 @@ void ShapesManager::initBallVelocity()
         primary.prevCenter = primary.state.center;
         m_balls.push_back( primary );
     }
-    m_balls.front().state.vel = vel;
+
+    // Bio-AI flow scale is applied immediately at launch (exactly 1 while the Curator is inactive).
+    // Launch cap: a clean clear never launches the next level above its start ceiling, and the
+    // trimmed scale is the one kept in flight (no speed jump on the first brick hit).
+    BallInstance& primary = m_balls.front();
+    primary.baseSpeed = std::clamp( m_currentBallSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
+    m_appliedBioSpeedScale = Physics::launchBioSpeedScale(
+        primary.baseSpeed,
+        targetBioSpeedScale(),
+        StageDirector::profileForStage( m_stage ).levelStartMaxSpeed );
+    const float launchSpeed = Physics::effectiveBallSpeed(
+        primary.baseSpeed,
+        false,
+        m_appliedBioSpeedScale,
+        m_arenaCfg.minSpeed,
+        m_arenaCfg.maxSpeed,
+        AiProtocols::kLimiterMaxSpeed,
+        kInitialBallSpeedPxPerSec );
+
+    const float rad = glm::radians( static_cast<float>( angleDeg ) );
+    const Physics::Vec2 vel {
+        launchSpeed * std::cos( rad ),
+        launchSpeed * std::sin( rad )
+    };
+    primary.state.vel = vel;
     m_ball->setVelocity( vel );
 }
 
@@ -450,7 +472,6 @@ void ShapesManager::stop()
     m_balls.front().state.vel = { 0.0f, 0.0f };
     m_balls.front().magLocked = false;
     m_balls.front().robotHoldSec = 0.0f;
-    m_balls.front().limiterSavedSpeed = 0.0f;
 
     m_particles->clear();
     m_explosions->clear();
@@ -551,25 +572,55 @@ void ShapesManager::updatePaddleInput( float dtSec, int remainingSteps )
         for ( const auto& b : m_balls )
             m_robotBallScratch.push_back( b.state );
         const std::size_t primaryIdx = AiProtocols::selectPrimaryBallIndex( m_robotBallScratch, m_paddleState.box.top() );
-        float aimOffsetNorm = 0.0f;
-        float preferredTargetX = -1.0f;
-        if ( curatorHintsAllowed() )
+        const bool overheat = m_protocols.isOverheatActive();
+
+        std::array<RobotTactics::CapsuleView, AiProtocols::kMaxActiveCapsules> capViews {};
+        std::size_t capCount = 0u;
+        for ( const auto& cap : m_capsules )
         {
-            if ( m_curatorAdvice.robotTactic == BioCurator::RobotTacticHint::SkillShot )
-                aimOffsetNorm = kCuratorSkillShotAim;
-            else if ( m_curatorAdvice.robotTactic == BioCurator::RobotTacticHint::RedPriority )
-                preferredTargetX = curatorPreferredRedTargetX();
+            if ( capCount >= RobotTactics::kMaxCapsules )
+                break;
+            if ( !cap.active || cap.kind == AiProtocols::ProtocolKind::None )
+                continue;
+            RobotTactics::CapsuleView& view = capViews[ capCount++ ];
+            view.x = cap.box.center().x;
+            view.y = cap.box.bottom();
+            view.w = cap.box.w;
+            view.h = cap.box.h;
+            view.vy = cap.fallSpeed;
+            view.kind = cap.kind;
         }
-        Physics::updateRobotPaddle(
-            m_paddleState,
-            m_balls[ primaryIdx ].state,
-            m_physBricks,
-            dtSec,
-            paddleCfg,
-            m_robotDryBounces,
-            !m_protocols.isOverheatActive(),
-            aimOffsetNorm,
-            preferredTargetX );
+
+        RobotTactics::RuntimeContext ctx {};
+        ctx.dryBounces = m_robotDryBounces;
+        ctx.allowEmergencyCatch = !overheat;
+        ctx.pierceActive = m_protocols.isPierceActive();
+        ctx.activeBallCount = m_balls.size();
+        ctx.profile = RobotTactics::mapCuratorAdvice( m_curatorAdvice, overheat, m_robotDryBounces );
+
+        const BallInstance& primary = m_balls[ primaryIdx ];
+        const RobotTactics::TacticalDecision decision = primary.magLocked
+            ? RobotTactics::computeMagLockAimTarget(
+                  primary.state,
+                  primary.magLaunchVel,
+                  primary.magOffsetX,
+                  AiProtocols::kRobotMagHoldSec - primary.robotHoldSec,
+                  m_paddleState.box,
+                  m_physBricks.data(),
+                  m_physBricks.size(),
+                  paddleCfg,
+                  ctx )
+            : RobotTactics::computeTacticalTarget(
+                  primary.state,
+                  m_paddleState.box,
+                  m_physBricks.data(),
+                  m_physBricks.size(),
+                  capViews.data(),
+                  capCount,
+                  paddleCfg,
+                  ctx );
+
+        RobotTactics::updateTacticalRobotPaddle( m_paddleState, primary.state, decision, dtSec, paddleCfg, !overheat );
     }
 
     m_board->moveTo( m_paddleState.box.x, m_paddleState.box.y );
@@ -627,17 +678,9 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                 queueCommandEvent( m_eventHandler, wxEVT_PING, 118 );
             if ( protoStep.limiterExpired )
             {
+                // Canonical baseSpeed already holds every brick / EM gain made during the burst.
                 for ( auto& b : m_balls )
-                {
-                    if ( b.limiterSavedSpeed <= 0.0f )
-                        continue;
-                    Physics::Vec2& v = b.magLocked ? b.magLaunchVel : b.state.vel;
-                    const float curSpd = Physics::length( v );
-                    const float restored = AiProtocols::restoreLimiterSpeed(
-                        curSpd, b.limiterSavedSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
-                    v = Physics::normalizeSafe( v, { 0.35f, 0.93f } ) * restored;
-                    b.limiterSavedSpeed = 0.0f;
-                }
+                    applyBallEffectiveSpeed( b );
             }
 
             // Advance falling protocol capsules and activate any caught by the manipulator
@@ -668,6 +711,8 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
             {
                 BallInstance& inst = m_balls[ ballIdx ];
                 inst.state.radius = ballRadius;
+                if ( !( inst.baseSpeed > 0.0f ) || !std::isfinite( inst.baseSpeed ) )
+                    inst.baseSpeed = std::clamp( m_currentBallSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
 
                 if ( inst.magLocked )
                 {
@@ -717,10 +762,6 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                         m_curatorSkillShotImpulse = 1.0f;
                         m_paddleRecoil.trigger( Resonance::PaddleRecoil::kMaxOffsetPx );
                         m_paddleSkillFlashSec = 0.16f;
-                        m_currentBallSpeed = std::clamp(
-                            Physics::length( inst.state.vel ),
-                            m_arenaCfg.minSpeed,
-                            m_arenaCfg.maxSpeed );
                         m_particles->spawnBurst(
                             ev.skillShotPos,
                             ev.skillShotDir,
@@ -741,6 +782,28 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                         m_paddleRecoil.trigger();
                     }
 
+                    if ( ev.hitPaddleTop )
+                    {
+                        // Contact-only Bio-AI flow step (every flight arc stays Newtonian). Skill
+                        // Shot bounces and LimiterOff keep their earned peak: no downward damping.
+                        const bool allowDown = !ev.skillShot && !m_protocols.isLimiterActive();
+                        const float prevScale = m_appliedBioSpeedScale;
+                        m_appliedBioSpeedScale = Physics::stepBioSpeedScaleOnContact(
+                            m_appliedBioSpeedScale, targetBioSpeedScale(), allowDown );
+                        if ( ev.skillShot )
+                        {
+                            // Canonical Skill Shot burst (same cap rule as the paddle bounce).
+                            const float skillCap = ( std::max )( inst.baseSpeed, m_arenaCfg.skillShotMaxSpeed );
+                            inst.baseSpeed = std::clamp(
+                                ( std::min )( inst.baseSpeed * m_arenaCfg.skillShotSpeedMultiplier, skillCap ),
+                                m_arenaCfg.minSpeed,
+                                m_arenaCfg.maxSpeed );
+                            m_currentBallSpeed = inst.baseSpeed;
+                        }
+                        if ( m_appliedBioSpeedScale != 1.0f || ev.skillShot || m_appliedBioSpeedScale != prevScale )
+                            applyBallEffectiveSpeed( inst );
+                    }
+
                     if ( ev.hitPaddleTop && m_protocols.isMagLockActive() && m_protocols.consumeMagLockCharge() )
                     {
                         inst.magLocked = true;
@@ -757,6 +820,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                 {
                     m_robotDryBounces = 0;
                     unsigned int emBoostCount = 0u;
+                    unsigned int directDestroyed = 0u;
                     std::vector<std::size_t> directRedDetonators;
 
                     auto awardDestruction = [ & ]( const brickPtr& destroyedBrick )
@@ -846,6 +910,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                                 armorHitOccurred = true;
                                 continue;
                             }
+                            ++directDestroyed;
 
                             const auto role = BrickMechanics::roleForType( static_cast<unsigned char>( brick->type() ) );
                             if ( role == BrickMechanics::BrickRole::EmAccelerator )
@@ -907,20 +972,17 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                         }
                     }
 
-                    // PURPLE EM accelerator: direct-hit velocity surge (strictly clamped to arena maxSpeed)
-                    if ( emBoostCount > 0u )
-                    {
-                        float spd = Physics::length( inst.state.vel );
-                        for ( unsigned int i = 0u; i < emBoostCount; ++i )
-                            spd = BrickMechanics::applyEmBoost( spd, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
-                        inst.state.vel = Physics::normalizeSafe( inst.state.vel, { 0.0f, 1.0f } ) * spd;
-                    }
-
-                    const float rawSpd = Physics::length( inst.state.vel );
-                    const float baseSpd = m_protocols.isLimiterActive()
-                        ? AiProtocols::restoreLimiterSpeed( rawSpd, inst.limiterSavedSpeed, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed )
-                        : rawSpd;
-                    m_currentBallSpeed = std::clamp( baseSpd, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
+                    // Canonical speed advance: per-brick step, then the PURPLE EM accelerator surge
+                    // (strictly clamped to arena maxSpeed). The flying speed is derived forward.
+                    float base = std::clamp(
+                        inst.baseSpeed + m_arenaCfg.speedStepOnBrick * static_cast<float>( directDestroyed ),
+                        m_arenaCfg.minSpeed,
+                        m_arenaCfg.maxSpeed );
+                    for ( unsigned int i = 0u; i < emBoostCount; ++i )
+                        base = BrickMechanics::applyEmBoost( base, m_arenaCfg.minSpeed, m_arenaCfg.maxSpeed );
+                    inst.baseSpeed = base;
+                    m_currentBallSpeed = inst.baseSpeed;
+                    applyBallEffectiveSpeed( inst );
 
                     if ( m_bricks->empty() )
                         break;

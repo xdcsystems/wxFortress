@@ -17,6 +17,8 @@
 //   * A 4-state adaptive watchdog (Nominal / Scaled / Cooldown / Disabled) bounds the CPU cost on
 //     slow 2-core CPUs and isolates numerical faults (corrupt state is never written to disk).
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -87,6 +89,11 @@ namespace BioCurator
         uint8_t flags { 0 };              // CuratorFlagBit
     };
 
+    // Bio-AI Flow-State ball speed scale bounds (invisible, contact-only DDA in ShapesManager).
+    inline constexpr float kBallSpeedScaleMin = 0.78f;
+    inline constexpr float kBallSpeedScaleMax = 1.12f;
+    inline constexpr float kBallSpeedScaleNeutral = 1.0f;
+
     // Curator -> game advice. active == false means: ignore every hint (bit-identical fallback).
     struct CuratorAdvice
     {
@@ -99,10 +106,97 @@ namespace BioCurator
         WatchdogTier tier { WatchdogTier::Nominal };
         uint32_t activeSynapses { 0 };
         uint64_t tickCount { 0 };
+        float ballSpeedScale { kBallSpeedScaleNeutral }; // [kBallSpeedScaleMin, kBallSpeedScaleMax]
     };
 
     static_assert( std::is_trivially_copyable_v<InputSnapshot>, "InputSnapshot must be trivially copyable" );
     static_assert( std::is_trivially_copyable_v<CuratorAdvice>, "CuratorAdvice must be trivially copyable" );
+
+    // Target ball speed scale from the Curator state. Serotonin (confounded by stage-clear and
+    // defence inputs) and ungated noradrenaline (rises on breaches AND skill shots) are left out.
+    // struggleRelief (0 .. 1) is the life-lost latch kept by the bridge worker.
+    inline float computeTargetBallSpeedScale(
+        float stagePressureBias,
+        int protocolVote,
+        float daLevel,
+        float ecbLevel,
+        float struggleRelief ) noexcept
+    {
+        const float pressure = std::isfinite( stagePressureBias ) ? std::clamp( stagePressureBias, -1.0f, 1.0f ) : 0.0f;
+        const float vote = static_cast<float>( std::clamp( protocolVote, -1, 1 ) );
+        const float daCentered = std::isfinite( daLevel ) ? ( std::clamp( daLevel, 0.0f, 1.0f ) - 0.5f ) : 0.0f;
+        const float ecbDamp = std::isfinite( ecbLevel ) ? ( std::max )( 0.0f, std::clamp( ecbLevel, 0.0f, 1.0f ) - 0.5f ) : 0.0f;
+        const float relief = std::isfinite( struggleRelief ) ? std::clamp( struggleRelief, 0.0f, 1.0f ) : 0.0f;
+
+        const float raw = 1.0f
+            + 0.06f * pressure
+            + 0.02f * vote
+            + 0.08f * daCentered
+            - 0.04f * ecbDamp
+            - 0.26f * relief;
+        return std::clamp( raw, kBallSpeedScaleMin, kBallSpeedScaleMax );
+    }
+
+    // Life-lost relief latch: +0.45 per lost life (max 1), halved on REWARD, quartered on
+    // STAGE_CLEARED. Applied on every worker tick, fresh input or not.
+    inline float latchStruggleRelief( float relief, uint8_t flags ) noexcept
+    {
+        float r = std::isfinite( relief ) ? std::clamp( relief, 0.0f, 1.0f ) : 0.0f;
+        if ( ( flags & CURATOR_FLAG_LIFE_LOST ) != 0u )
+            r = ( std::min )( 1.0f, r + 0.45f );
+        if ( ( flags & CURATOR_FLAG_REWARD ) != 0u )
+            r *= 0.50f;
+        if ( ( flags & CURATOR_FLAG_STAGE_CLEARED ) != 0u )
+            r *= 0.25f;
+        return r;
+    }
+
+    // Relief decay over biological time (30 s time constant). Called only for fresh input, i.e.
+    // during active play, so a pause or a launch countdown never erodes it.
+    inline float decayStruggleRelief( float relief, double bioMs ) noexcept
+    {
+        const float r = std::isfinite( relief ) ? std::clamp( relief, 0.0f, 1.0f ) : 0.0f;
+        if ( !std::isfinite( bioMs ) || bioMs <= 0.0 )
+            return r;
+        return r * std::exp( -static_cast<float>( bioMs ) / 30000.0f );
+    }
+
+    // Linear fade times of the one-shot observation impulses (the game decays them at this rate
+    // during play; the bridge keeps the same schedule while it re-feeds a stale snapshot).
+    inline constexpr double kBreachImpulseDecaySec = 3.0;
+    inline constexpr double kSkillShotImpulseDecaySec = 2.0;
+
+    // Pause / NEWROUND: no fresh snapshot arrives and the worker re-feeds the last one. Its
+    // impulses keep fading by the elapsed wall time instead of holding a stale 1.0 for as long as
+    // the player waits; every other field is kept as last observed.
+    inline void decayStaleImpulses( InputSnapshot& in, double elapsedMs ) noexcept
+    {
+        if ( !std::isfinite( elapsedMs ) || elapsedMs <= 0.0 )
+            return;
+        const double dt = elapsedMs / 1000.0;
+        in.breachImpulse = std::isfinite( in.breachImpulse )
+            ? ( std::max )( 0.0, in.breachImpulse - dt / kBreachImpulseDecaySec )
+            : 0.0;
+        in.skillShotImpulse = std::isfinite( in.skillShotImpulse )
+            ? ( std::max )( 0.0, in.skillShotImpulse - dt / kSkillShotImpulseDecaySec )
+            : 0.0;
+    }
+
+    // Time-invariant asymmetric EMA of the speed scale: fast down (tau 460 ms, alpha ~0.35 per
+    // 200 ms), slow up (tau 1230 ms, alpha ~0.15 per 200 ms). One 200 ms step equals four 50 ms
+    // steps toward the same target, so the watchdog tier does not change the response.
+    inline float smoothBallSpeedScale( float smoothed, float target, double bioMs ) noexcept
+    {
+        const float cur = std::isfinite( smoothed ) ? std::clamp( smoothed, kBallSpeedScaleMin, kBallSpeedScaleMax )
+                                                    : kBallSpeedScaleNeutral;
+        const float tgt = std::isfinite( target ) ? std::clamp( target, kBallSpeedScaleMin, kBallSpeedScaleMax )
+                                                  : kBallSpeedScaleNeutral;
+        if ( !std::isfinite( bioMs ) || bioMs <= 0.0 )
+            return cur;
+        const float tauMs = ( tgt < cur ) ? 460.0f : 1230.0f;
+        const float alpha = 1.0f - std::exp( -static_cast<float>( bioMs ) / tauMs );
+        return std::clamp( cur + alpha * ( tgt - cur ), kBallSpeedScaleMin, kBallSpeedScaleMax );
+    }
 
     // ---- Watchdog budget ----------------------------------------------------------------------
     inline constexpr double kTickPeriodMs = 200.0;          // 5 Hz
@@ -175,7 +269,11 @@ namespace BioCurator
             bool openForTest( const BridgeConfig& cfg );
             // One worker tick with a simulated wall time instead of the measured one. While in
             // Cooldown the simulated wall time counts down the cooldown instead of stepping.
-            CuratorAdvice stepForTest( const InputSnapshot& in, double simulatedWallMs );
+            // freshInput == false plays a tick without a new snapshot (pause / countdown): like the
+            // worker it re-feeds the last fresh snapshot with faded impulses; only in.flags is used.
+            CuratorAdvice stepForTest( const InputSnapshot& in, double simulatedWallMs, bool freshInput = true );
+            // Worker-owned speed-control state (test observation only).
+            float struggleReliefForTest() const noexcept;
             // Consolidation (+ save) exactly as requestConsolidation() runs it on the worker.
             bool consolidateForTest( bool saveAfter );
             // The worker's input drain: newest snapshot (if any) with all accumulated flags.

@@ -274,11 +274,16 @@ namespace BioCurator
         std::unique_ptr<BioCore::BioCuratorBrain> brain;
         Watchdog watchdog {};
         InputSnapshot lastInput {};
+        Clock::time_point lastDrainAt {};
+        bool drainedOnce { false };
         uint64_t ticksRan { 0u };
         bool numericalFault { false };
         double cooldownElapsedMs { 0.0 };
         Clock::time_point cooldownStart {};
         double injectedFault { 0.0 };
+        float struggleRelief { 0.0f };                       // life-lost latch (speed control)
+        float smoothedSpeedScale { kBallSpeedScaleNeutral }; // EMA of the target speed scale
+        std::atomic<float> obsStruggleRelief { 0.0f };
 
         // ---- Lifecycle -----------------------------------------------------------------------
         std::mutex mtx;
@@ -326,8 +331,16 @@ namespace BioCurator
             obsLoad.store( static_cast<uint8_t>( st ), std::memory_order_release );
         }
 
+        void resetSpeedControl() noexcept
+        {
+            struggleRelief = 0.0f;
+            smoothedSpeedScale = kBallSpeedScaleNeutral;
+            obsStruggleRelief.store( 0.0f, std::memory_order_release );
+        }
+
         void openBrain()
         {
+            resetSpeedControl();
             brain = std::make_unique<BioCore::BioCuratorBrain>( cfg.seed );
             loadBrain();
             updateObservation();
@@ -357,20 +370,30 @@ namespace BioCurator
                     watchdog.disable();
             }
             watchdog.finishCooldown();
+            resetSpeedControl();
             updateObservation();
         }
 
         bool drain( InputSnapshot& out ) noexcept
         {
+            const Clock::time_point now = Clock::now();
+            const double elapsedMs = drainedOnce
+                ? std::chrono::duration<double, std::milli>( now - lastDrainAt ).count()
+                : 0.0;
+            lastDrainAt = now;
+            drainedOnce = true;
             const bool fresh = inputBuf.consume( lastInput );
+            if ( !fresh )
+                decayStaleImpulses( lastInput, elapsedMs );
             out = lastInput;
             out.flags = pendingFlags.exchange( 0u, std::memory_order_acq_rel );
             return fresh;
         }
 
         // One Curator tick. simulated: use simulatedWallMs instead of the measured wall time and
-        // count the cooldown down with it (deterministic tests).
-        CuratorAdvice tick( const InputSnapshot& in, double simulatedWallMs, bool simulated )
+        // count the cooldown down with it (deterministic tests). fresh: a new snapshot arrived
+        // (active play); without one the relief latch is held (pause / countdown).
+        CuratorAdvice tick( const InputSnapshot& in, double simulatedWallMs, bool simulated, bool fresh )
         {
             if ( !brain || watchdog.tier() == WatchdogTier::Disabled )
                 return publishInactive();
@@ -387,6 +410,12 @@ namespace BioCurator
                 if ( watchdog.tier() == WatchdogTier::Disabled )
                     return publishInactive();
             }
+
+            // Relief latch first, so a life lost during NEWROUND is seen by the next launch.
+            struggleRelief = latchStruggleRelief( struggleRelief, in.flags );
+            if ( fresh )
+                struggleRelief = decayStruggleRelief( struggleRelief, watchdog.bioMs() );
+            obsStruggleRelief.store( struggleRelief, std::memory_order_release );
 
             // Domain check before the step: a non-finite observation never reaches the brain.
             if ( !inputFinite( in ) )
@@ -426,6 +455,14 @@ namespace BioCurator
             a.stagePressureBias = static_cast<float>( std::clamp( res.stage_pressure_bias, -1.0, 1.0 ) );
             a.triggerSlowMoSalience = res.trigger_slowmo_salience;
             a.dominantModulator = static_cast<ModulatorHint>( res.dominant_modulator );
+            const float rawTarget = computeTargetBallSpeedScale(
+                a.stagePressureBias,
+                static_cast<int>( a.protocolBias ),
+                static_cast<float>( res.da_level ),
+                static_cast<float>( res.ecb_level ),
+                struggleRelief );
+            smoothedSpeedScale = smoothBallSpeedScale( smoothedSpeedScale, rawTarget, bioMs );
+            a.ballSpeedScale = smoothedSpeedScale;
             adviceBuf.publish( a );
             updateObservation();
             return a;
@@ -507,8 +544,8 @@ namespace BioCurator
                 else if ( watchdog.tier() != WatchdogTier::Disabled && now >= next )
                 {
                     InputSnapshot in {};
-                    drain( in );
-                    tick( in, 0.0, false );
+                    const bool fresh = drain( in );
+                    tick( in, 0.0, false, fresh );
                     const Clock::time_point after = Clock::now();
                     next += period;
                     if ( next < after + minYield )
@@ -707,13 +744,30 @@ namespace BioCurator
         }
     }
 
-    CuratorAdvice BioCuratorBridge::stepForTest( const InputSnapshot& in, double simulatedWallMs )
+    CuratorAdvice BioCuratorBridge::stepForTest( const InputSnapshot& in, double simulatedWallMs, bool freshInput )
     {
         if ( !m_impl || !m_impl->testMode )
             return CuratorAdvice {};
-        InputSnapshot x = in;
-        x.flags = static_cast<uint8_t>( x.flags | m_impl->pendingFlags.exchange( 0u, std::memory_order_acq_rel ) );
-        return m_impl->tick( x, simulatedWallMs, true );
+        // Mirrors the worker's drain(): a fresh snapshot replaces the held one; a stale tick
+        // re-feeds the held one with its impulses faded by the simulated wall time.
+        InputSnapshot x {};
+        if ( freshInput )
+        {
+            m_impl->lastInput = in;
+            x = in;
+        }
+        else
+        {
+            decayStaleImpulses( m_impl->lastInput, simulatedWallMs );
+            x = m_impl->lastInput;
+        }
+        x.flags = static_cast<uint8_t>( in.flags | m_impl->pendingFlags.exchange( 0u, std::memory_order_acq_rel ) );
+        return m_impl->tick( x, simulatedWallMs, true, freshInput );
+    }
+
+    float BioCuratorBridge::struggleReliefForTest() const noexcept
+    {
+        return m_impl ? m_impl->obsStruggleRelief.load( std::memory_order_acquire ) : 0.0f;
     }
 
     bool BioCuratorBridge::consolidateForTest( bool saveAfter )
@@ -764,7 +818,8 @@ namespace BioCurator
     uint32_t BioCuratorBridge::completedSaves() const noexcept { return 0u; }
     uint32_t BioCuratorBridge::completedConsolidations() const noexcept { return 0u; }
     bool BioCuratorBridge::openForTest( const BridgeConfig& ) { return false; }
-    CuratorAdvice BioCuratorBridge::stepForTest( const InputSnapshot&, double ) { return CuratorAdvice {}; }
+    CuratorAdvice BioCuratorBridge::stepForTest( const InputSnapshot&, double, bool ) { return CuratorAdvice {}; }
+    float BioCuratorBridge::struggleReliefForTest() const noexcept { return 0.0f; }
     bool BioCuratorBridge::consolidateForTest( bool ) { return false; }
     bool BioCuratorBridge::drainInputForTest( InputSnapshot& ) noexcept { return false; }
     void BioCuratorBridge::injectConservationFaultForTest( double ) noexcept {}

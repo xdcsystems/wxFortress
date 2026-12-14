@@ -98,6 +98,7 @@ class RenderWindow final : public wxGLCanvas
         void resetSimulationTiming();
         void startBioCurator();
         void tickBioCurator( double dtSec );
+        void publishBioCuratorSnapshot();
 
         // Private data
         std::unique_ptr<wxGLContext> m_context;
@@ -141,6 +142,7 @@ class RenderWindow final : public wxGLCanvas
         BioCurator::CuratorAdvice m_curatorAdvice {};
         double m_curatorAccumSec { 0.0 };
         bool m_curatorRoundRewardPending { false };
+        bool m_curatorResetSnapshotPending { false }; // publish once the reset level is loaded
 
         State m_state { State::PLAY };
         State m_prevState { State::NEWROUND };

@@ -49,25 +49,28 @@ TEST( CuratorVoiceTest, SpecTableCoversAllTenVoices )
 
 TEST( CuratorVoiceTest, TelemetryGlobalAndPerClipCooldownPreventsSpam )
 {
+    EXPECT_DOUBLE_EQ( CuratorVoice::Config {}.globalCooldownSec, 6.0 );
     GateState g {};
     EXPECT_EQ( g.request( Id::PlasmaPeak, false, false ), Decision::PlayNow );
-    // Global cooldown (4.5 s) blocks any other telemetry line.
+    // Global cooldown (6.0 s) blocks any other telemetry line.
     EXPECT_EQ( g.request( Id::VectorCut, false, false ), Decision::Drop );
-    advance( g, 4.4 );
+    advance( g, 5.9 );
     EXPECT_EQ( g.request( Id::VectorCut, false, false ), Decision::Drop );
     advance( g, 0.2 );
-    EXPECT_EQ( g.request( Id::VectorCut, false, false ), Decision::PlayNow );
+    EXPECT_EQ( g.request( Id::VectorCut, false, false ), Decision::PlayNow );    // 6.1 s
 
-    // Per-clip cooldown (10 s) outlives the global one.
-    advance( g, 4.6 );
-    EXPECT_EQ( g.request( Id::PlasmaPeak, false, false ), Decision::Drop );    // 9.2 s after the first
-    advance( g, 0.9 );
-    EXPECT_EQ( g.request( Id::PlasmaPeak, false, false ), Decision::PlayNow ); // 10.1 s after the first
-    advance( g, 5.0 );
-    EXPECT_EQ( g.request( Id::PlasmaPeak, false, false ), Decision::Drop );    // 5 s: per-clip CD
+    // 10.1 s after the first PlasmaPeak: its own clip cooldown is over, the global one is not.
+    advance( g, 4.0 );
+    EXPECT_EQ( g.request( Id::PlasmaPeak, false, false ), Decision::Drop );
+    advance( g, 2.1 );
+    EXPECT_EQ( g.request( Id::PlasmaPeak, false, false ), Decision::PlayNow );   // 12.2 s
+
+    // Per-clip cooldown (10 s) outlives the global one (6 s).
+    advance( g, 6.1 );
+    EXPECT_EQ( g.request( Id::PlasmaPeak, false, false ), Decision::Drop );      // 6.1 s: per-clip CD
     EXPECT_EQ( g.request( Id::Escalation, false, false ), Decision::PlayNow );
 
-    // Robot toggles only apply the short toggle cooldown, not the 4.5 s global one.
+    // Robot toggles only apply the short toggle cooldown, not the 6.0 s global one.
     GateState r {};
     EXPECT_EQ( r.request( Id::RobotOn, false, false ), Decision::PlayNow );
     EXPECT_NEAR( r.globalCooldownRemaining, 0.4, 1e-12 );
@@ -204,4 +207,97 @@ TEST( CuratorVoiceTest, StepGuardsNonFiniteAndClampsDt )
 
     // Invalid id is always dropped.
     EXPECT_EQ( g.request( Id::Count, false, false ), Decision::Drop );
+}
+
+TEST( CuratorVoiceTest, RoundBudgetCapsProtocolRiskAndPreservesPendingAndCooldowns )
+{
+    const auto& risk = CuratorVoice::specFor( Id::ProtocolRisk );
+    EXPECT_EQ( risk.maxPlaysPerRound, 1u );
+    EXPECT_DOUBLE_EQ( risk.perClipCooldownSec, 30.0 );
+    for ( std::size_t i = 0; i < CuratorVoice::kCount; ++i )
+    {
+        const Id id = static_cast<Id>( i );
+        if ( id != Id::ProtocolRisk )
+        {
+            EXPECT_EQ( CuratorVoice::specFor( id ).maxPlaysPerRound, 0u ) << i;
+        }
+    }
+
+    GateState g {};
+    ASSERT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::PlayNow );
+    EXPECT_EQ( g.roundPlayCount[ CuratorVoice::indexOf( Id::ProtocolRisk ) ], 1u );
+
+    // A breach line queued behind the breach jingle ...
+    advance( g, 6.5 );
+    ASSERT_EQ( g.request( Id::Breach, false, true ), Decision::QueuePending );
+    ASSERT_TRUE( g.hasPending );
+    // ... is never clobbered by a budget-capped ProtocolRisk, even while the SFX blocks.
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, true ), Decision::Drop );
+    EXPECT_TRUE( g.hasPending );
+    EXPECT_EQ( g.pendingId, Id::Breach );
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::Drop );
+
+    // New round: budget re-armed, pending Breach and the 30 s clip cooldown are kept.
+    const double cdBefore = g.clipCooldownRemaining[ CuratorVoice::indexOf( Id::ProtocolRisk ) ];
+    const double globalBefore = g.globalCooldownRemaining;
+    g.onNewRound();
+    EXPECT_EQ( g.roundPlayCount[ CuratorVoice::indexOf( Id::ProtocolRisk ) ], 0u );
+    EXPECT_TRUE( g.hasPending );
+    EXPECT_EQ( g.pendingId, Id::Breach );
+    EXPECT_DOUBLE_EQ( g.clipCooldownRemaining[ CuratorVoice::indexOf( Id::ProtocolRisk ) ], cdBefore );
+    EXPECT_DOUBLE_EQ( g.globalCooldownRemaining, globalBefore );
+    EXPECT_GT( cdBefore, 20.0 );
+
+    // The pending Breach still plays once the jingle ends.
+    Id out = Id::Count;
+    ASSERT_TRUE( g.popReadyPending( false, false, out ) );
+    EXPECT_EQ( out, Id::Breach );
+
+    // Budget re-armed but the cross-level 30 s cooldown still blocks ...
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::Drop );
+    EXPECT_EQ( g.roundPlayCount[ CuratorVoice::indexOf( Id::ProtocolRisk ) ], 0u ); // drops never burn the budget
+    // ... until both the new round and 30 s have passed.
+    advance( g, 24.0 );
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::PlayNow );
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::Drop );
+
+    // Without a new round the budget alone keeps it silent, even after the cooldown.
+    advance( g, 31.0 );
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::Drop );
+    g.onNewRound();
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::PlayNow );
+
+    // Saturating counter.
+    GateState s {};
+    s.roundPlayCount[ CuratorVoice::indexOf( Id::Escalation ) ] = 255u;
+    EXPECT_EQ( s.request( Id::Escalation, false, false ), Decision::PlayNow );
+    EXPECT_EQ( s.roundPlayCount[ CuratorVoice::indexOf( Id::Escalation ) ], 255u );
+}
+
+TEST( CuratorVoiceTest, BlockedProtocolRiskNeverBurnsTheRoundBudget )
+{
+    // ProtocolRisk does not defer: behind a blocking SFX (jingle) it is dropped, and a drop must
+    // leave its one-per-round budget intact for the next risky activation.
+    GateState g {};
+    const std::size_t risk = CuratorVoice::indexOf( Id::ProtocolRisk );
+    for ( int i = 0; i < 5; ++i )
+    {
+        EXPECT_EQ( g.request( Id::ProtocolRisk, false, true ), Decision::Drop );
+        EXPECT_FALSE( g.hasPending );
+        EXPECT_EQ( g.roundPlayCount[ risk ], 0u );
+        EXPECT_DOUBLE_EQ( g.clipCooldownRemaining[ risk ], 0.0 );
+    }
+    // Behind a playing Critical voice it is dropped as well, still without spending the budget.
+    advance( g, 1.0 );
+    ASSERT_EQ( g.request( Id::StageNominal, false, false ), Decision::PlayNow );
+    EXPECT_EQ( g.request( Id::ProtocolRisk, true, false ), Decision::Drop );
+    EXPECT_EQ( g.roundPlayCount[ risk ], 0u );
+
+    // Once nothing blocks it, the first request still plays, and only that one is counted.
+    EXPECT_EQ( g.request( Id::ProtocolRisk, false, false ), Decision::PlayNow );
+    EXPECT_EQ( g.roundPlayCount[ risk ], 1u );
+
+    // Out-of-range ids never pass the budget check (no out-of-bounds read).
+    EXPECT_FALSE( g.roundCapAllows( Id::Count, CuratorVoice::specFor( Id::ProtocolRisk ) ) );
+    EXPECT_FALSE( g.roundCapAllows( static_cast<Id>( 200 ), CuratorVoice::specFor( Id::Escalation ) ) );
 }

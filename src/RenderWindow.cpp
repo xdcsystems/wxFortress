@@ -272,13 +272,21 @@ void RenderWindow::tickBioCurator( double dtSec )
         return;
     m_curatorAccumSec = 0.0;
 
+    publishBioCuratorSnapshot();
+    m_curatorAdvice = m_bioCurator.pollAdvice();
+    m_shapesManager->setCuratorAdvice( m_curatorAdvice );
+}
+
+// Wait-free hand-off of the current observation (with the record gap) to the Curator worker.
+void RenderWindow::publishBioCuratorSnapshot()
+{
+    if ( !m_shapesManager || !m_bioCurator.isRunning() )
+        return;
     BioCurator::InputSnapshot in = m_shapesManager->curatorSnapshot();
     in.recordGapNorm = ( m_hiScore > 0u && m_currentScore < m_hiScore )
         ? static_cast<double>( m_hiScore - m_currentScore ) / static_cast<double>( m_hiScore )
         : 0.0;
     m_bioCurator.publishInput( in );
-    m_curatorAdvice = m_bioCurator.pollAdvice();
-    m_shapesManager->setCuratorAdvice( m_curatorAdvice );
 }
 
 void RenderWindow::playIntro()
@@ -295,7 +303,17 @@ void RenderWindow::loadLevel( unsigned short level )
         if ( m_curatorRoundRewardPending )
             m_bioCurator.raiseFlags( BioCurator::CURATOR_FLAG_REWARD );
         m_curatorRoundRewardPending = false;
+        // New level only: a same-level retry after a breach must not re-arm ProtocolRisk.
+        if ( level != m_currentLevel && m_soundManager )
+            m_soundManager->resetCuratorVoiceRound();
         m_currentLevel = level;
+        // After a Game Over / stage reset the cleared telemetry is published only now, once the
+        // shapes carry the new stage and the score telemetry has been re-synced.
+        if ( m_curatorResetSnapshotPending )
+        {
+            m_curatorResetSnapshotPending = false;
+            publishBioCuratorSnapshot();
+        }
         m_newRecordInRound = false;
         m_roundFinishedAwaitingNext = false;
         m_highSpeedTriggeredInRound = false;
@@ -327,6 +345,11 @@ void RenderWindow::resetBallSpeed()
 {
     if ( m_shapesManager )
         m_shapesManager->resetBallSpeed();
+    // Game Over / new stage: the cleared telemetry (no breach state leaking into Stage 1) is
+    // published by the next loadLevel(), after the new stage and score are in place.
+    m_curatorResetSnapshotPending = true;
+    if ( m_soundManager )
+        m_soundManager->resetCuratorVoiceRound();
     m_stageIncidents = 0;
     if ( m_shapesManager )
         m_shapesManager->setStageIncidents( 0 );
@@ -387,7 +410,10 @@ void RenderWindow::start()
     m_highSpeedTriggeredInRound = false;
     resetSimulationTiming();
     if ( m_soundManager )
+    {
+        m_soundManager->resetCuratorVoiceRound();
         m_soundManager->playMusic( m_currentLevel );
+    }
 }
 
 void RenderWindow::triggerLaunch()
@@ -593,6 +619,15 @@ void RenderWindow::onIdle( wxIdleEvent &event )
                         m_soundManager->stopLaunchAudio();
                         m_soundManager->playRocket();
                     }
+                    // Fresh advice right before launch: the speed scale already reflects any
+                    // breach raised during NEWROUND / COUNTDOWN (no stale pre-breach advice).
+                    if ( m_bioCurator.isRunning() )
+                    {
+                        m_curatorAdvice = m_bioCurator.pollAdvice();
+                        if ( m_shapesManager )
+                            m_shapesManager->setCuratorAdvice( m_curatorAdvice );
+                    }
+                    m_curatorAccumSec = 0.0;
                     if ( m_shapesManager )
                         m_shapesManager->run( true );
                     m_state = State::RUN;
@@ -1045,7 +1080,8 @@ void RenderWindow::onProtocolActivated( wxCommandEvent &event )
     {
         const bool risky = AiProtocols::isRiskyProtocol( kind );
         m_soundManager->playProtocolActivate( risky );
-        if ( risky )
+        // Voice only on the entry edge into a risky state (ExtraLong != 0), not on chained pickups.
+        if ( risky && event.GetExtraLong() != 0L )
             m_soundManager->playCuratorVoice( CuratorVoiceId::ProtocolRisk );
     }
 }
@@ -1089,6 +1125,8 @@ void RenderWindow::onBallLost( wxCommandEvent &event )
     if ( m_shapesManager )
     {
         m_shapesManager->notifyBreach();
+        // Hand the breach to the worker now, so the relief latch acts before the next launch.
+        publishBioCuratorSnapshot();
         m_shapesManager->stop();
     }
     ++m_stageIncidents;

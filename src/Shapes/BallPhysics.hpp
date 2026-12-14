@@ -64,6 +64,7 @@ namespace Shapes::Physics
         Aabb box {};
         bool alive { true };
         unsigned char hp { 1 };
+        unsigned char typeVal { 0 }; // BrickMechanics::kType* (0 = Standard)
     };
 
     struct ArenaConfig
@@ -881,5 +882,95 @@ namespace Shapes::Physics
 
         paddle.box.x = std::clamp( paddle.box.x, 0.0f, maxLeft );
         paddle.speed = 0.0f;
+    }
+    // ---- Bio-AI Flow-State ball speed control (contact-only, forward-only canonical speed) ----
+    // The ball keeps an unscaled canonical baseSpeed; the flying speed is always derived forward
+    // from it (LimiterOff boost, then the Bio-AI scale), so no scale is ever divided back out.
+    inline constexpr float kBioSpeedScaleMin = 0.78f;
+    inline constexpr float kBioSpeedScaleMax = 1.12f;
+    inline constexpr float kBioSpeedMaxStepPerBounce = 0.08f;
+    // Mirrors AiProtocols::kLimiterSpeedMultiplier (AiProtocols.hpp includes this header and
+    // static_asserts the parity).
+    inline constexpr float kBioLimiterSpeedMultiplier = 1.18f;
+
+    inline float sanitizeBioSpeedScale( float scale ) noexcept
+    {
+        if ( !std::isfinite( scale ) )
+            return 1.0f;
+        return std::clamp( scale, kBioSpeedScaleMin, kBioSpeedScaleMax );
+    }
+
+    // Moves the applied scale toward the target by at most maxStep per paddle contact.
+    // allowDownward == false (Skill Shot bounce, LimiterOff) keeps an earned peak: no damping.
+    inline float stepBioSpeedScaleOnContact(
+        float currentScale,
+        float targetScale,
+        bool allowDownward,
+        float maxStep = kBioSpeedMaxStepPerBounce ) noexcept
+    {
+        const float cur = sanitizeBioSpeedScale( currentScale );
+        const float tgt = sanitizeBioSpeedScale( targetScale );
+        if ( !allowDownward && tgt < cur )
+            return cur;
+        const float step = ( std::isfinite( maxStep ) && maxStep > 0.0f ) ? maxStep : kBioSpeedMaxStepPerBounce;
+        const float delta = std::clamp( tgt - cur, -step, step );
+        return std::clamp( cur + delta, kBioSpeedScaleMin, kBioSpeedScaleMax );
+    }
+
+    // Applied scale at a serve under the level-start ceiling: an upward Bio-AI scale is trimmed so
+    // that baseSpeed * scale never exceeds max(baseSpeed, ceiling). The result is the scale that
+    // stays applied in flight, so a later re-apply (first brick hit) is continuous with the launch.
+    inline float launchBioSpeedScale( float baseSpeed, float targetScale, float ceiling ) noexcept
+    {
+        const float s = sanitizeBioSpeedScale( targetScale );
+        if ( !( s > 1.0f ) || !std::isfinite( baseSpeed ) || !( baseSpeed > 0.0f ) || !std::isfinite( ceiling ) )
+            return s;
+        const float cap = ( std::max )( baseSpeed, ceiling );
+        if ( baseSpeed * s <= cap )
+            return s;
+        return sanitizeBioSpeedScale( cap / baseSpeed );
+    }
+
+    namespace detail
+    {
+        // Same formula as AiProtocols::applyLimiterBoost (kept here to avoid a header cycle).
+        inline float limiterBoostedSpeed( float currentSpeed, float minSpeed, float maxSpeed, float limiterCap ) noexcept
+        {
+            const float safeMin = std::isfinite( minSpeed ) ? ( std::max )( 0.0f, minSpeed ) : 0.0f;
+            if ( !std::isfinite( currentSpeed ) || !std::isfinite( maxSpeed ) || !std::isfinite( limiterCap ) )
+                return safeMin;
+            const float arenaHi = ( std::max )( safeMin, maxSpeed );
+            const float clampedCur = std::clamp( currentSpeed, safeMin, arenaHi );
+            const float effectiveCap =
+                ( std::min )( arenaHi, ( std::max )( clampedCur, ( std::max )( safeMin, limiterCap ) ) );
+            return std::clamp( clampedCur * kBioLimiterSpeedMultiplier, safeMin, effectiveCap );
+        }
+    } // namespace detail
+
+    // Flying speed derived forward from the canonical baseSpeed. Downward Bio-AI damping never
+    // drops below min(preBio, dampFloorSpeed) (the L1 launch speed), so Level 1 never crawls.
+    inline float effectiveBallSpeed(
+        float baseSpeed,
+        bool limiterActive,
+        float bioScale,
+        float minSpeed,
+        float maxSpeed,
+        float limiterCap,
+        float dampFloorSpeed ) noexcept
+    {
+        const float safeMin = ( std::isfinite( minSpeed ) && minSpeed > 0.0f ) ? minSpeed : 1.0f;
+        const float safeMax = ( std::isfinite( maxSpeed ) && maxSpeed >= safeMin ) ? maxSpeed : safeMin;
+        const float safeBase = std::isfinite( baseSpeed ) ? std::clamp( baseSpeed, safeMin, safeMax ) : safeMin;
+        const float preBio = limiterActive
+            ? detail::limiterBoostedSpeed( safeBase, safeMin, safeMax, limiterCap )
+            : safeBase;
+        const float s = sanitizeBioSpeedScale( bioScale );
+        float scaled = preBio * s;
+        if ( s < 1.0f && std::isfinite( dampFloorSpeed ) && dampFloorSpeed > 0.0f )
+        {
+            const float floorSpd = ( std::min )( preBio, dampFloorSpeed );
+            scaled = ( std::max )( scaled, floorSpd );
+        }
+        return std::clamp( scaled, safeMin, safeMax );
     }
 } // namespace Shapes::Physics
