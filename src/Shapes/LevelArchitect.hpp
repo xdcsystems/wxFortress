@@ -41,6 +41,8 @@ namespace LevelArchitect
     inline constexpr uint32_t kStaggeredFullCols = 13u; // 28.5 + 13 * 57 = 769.5 px
     inline constexpr uint32_t kMinRows = 5u;
     inline constexpr uint32_t kMaxRows = 9u;
+    // Ball diameter: two passable cells of adjacent rows link only if they overlap this much.
+    inline constexpr float kBallDiameterPx = 16.0f;
 
     // ---- Playability invariants -------------------------------------------------------------------
     inline constexpr uint32_t kMinLiveBricks = 24u;
@@ -254,10 +256,12 @@ namespace LevelArchitect
             return total;
         }
 
-        // Upward reachability from row 0 to the last row through passable cells (8-connected: same
-        // row neighbours, and cells of the adjacent rows whose centres are at most one brick
-        // width apart, which also links staggered and aligned rows). Space right of a short row is
-        // empty arena and counts as passable.
+        // Upward reachability from row 0 to the last row through passable cells. Same-row
+        // neighbours link; cells of adjacent rows link only when their horizontal spans overlap by
+        // at least the ball diameter (a staggered 28.5 px offset links, a 57 px diagonal step with
+        // 0 px overlap does not). Arena space right of a row's last cell is empty: whole 57 px
+        // cells, then any remainder at least one ball wide (the 30.5 px right gap of a staggered
+        // row, mirroring its 28.5 px HALF lead on the left).
         inline bool hasCeilingChannel( const Grid& g, unsigned short stage )
         {
             if ( g.empty() )
@@ -265,7 +269,8 @@ namespace LevelArchitect
 
             struct Node
             {
-                float centerX;
+                float x0;
+                float x1;
                 bool passable;
             };
 
@@ -276,14 +281,16 @@ namespace LevelArchitect
                 for ( const int code : g[ r ] )
                 {
                     const float w = cellWidthPx( code );
-                    nodes[ r ].push_back( { x + 0.5f * w, isPassable( code, stage ) } );
+                    nodes[ r ].push_back( { x, x + w, isPassable( code, stage ) } );
                     x += w;
                 }
                 while ( x + kBrickWidthPx <= kArenaWidthPx + 1e-3f )
                 {
-                    nodes[ r ].push_back( { x + 0.5f * kBrickWidthPx, true } );
+                    nodes[ r ].push_back( { x, x + kBrickWidthPx, true } );
                     x += kBrickWidthPx;
                 }
+                if ( kArenaWidthPx - x >= kBallDiameterPx - 1e-3f )
+                    nodes[ r ].push_back( { x, kArenaWidthPx, true } );
             }
 
             std::vector<std::vector<uint8_t>> seen( g.size() );
@@ -301,7 +308,6 @@ namespace LevelArchitect
             }
 
             const std::size_t lastRow = g.size() - 1u;
-            constexpr float kLinkPx = kBrickWidthPx + 1e-3f;
             while ( !stack.empty() )
             {
                 const Cell c = stack.back();
@@ -309,17 +315,19 @@ namespace LevelArchitect
                 if ( c.r == lastRow )
                     return true;
 
-                const float cx = nodes[ c.r ][ c.i ].centerX;
+                const Node& from = nodes[ c.r ][ c.i ];
                 const std::size_t rLo = ( c.r == 0u ) ? 0u : c.r - 1u;
                 const std::size_t rHi = ( std::min )( lastRow, static_cast<std::size_t>( c.r ) + 1u );
                 for ( std::size_t r = rLo; r <= rHi; ++r )
                 {
                     for ( std::size_t i = 0; i < nodes[ r ].size(); ++i )
                     {
-                        if ( seen[ r ][ i ] || !nodes[ r ][ i ].passable )
+                        const Node& to = nodes[ r ][ i ];
+                        if ( seen[ r ][ i ] || !to.passable )
                             continue;
                         const bool sameRowNeighbour = ( r == c.r ) && ( i + 1u == c.i || c.i + 1u == i );
-                        const bool otherRowNeighbour = ( r != c.r ) && std::fabs( nodes[ r ][ i ].centerX - cx ) <= kLinkPx;
+                        const float overlap = ( std::min )( from.x1, to.x1 ) - ( std::max )( from.x0, to.x0 );
+                        const bool otherRowNeighbour = ( r != c.r ) && overlap >= kBallDiameterPx - 1e-3f;
                         if ( !sameRowNeighbour && !otherRowNeighbour )
                             continue;
                         seen[ r ][ i ] = 1u;
@@ -741,39 +749,39 @@ namespace LevelArchitect
                           [ half ]( const Cell& c, int code ) { return c.r <= half && isFillerOrArmor( code ); }, toYellow,
                           kMinYellow - yellow, kMaxYellow - yellow );
 
-            // Not enough bricks to convert: place YELLOW into empty lower cells, keeping the live cap.
+            // Not enough bricks to convert: place YELLOW into empty lower cells (mirrored pairs),
+            // keeping the live cap by clearing mirrored filler pairs, upper half first.
             const auto clearOrder = orderedCells( g, [ & ]( const Cell& c ) {
                 return -static_cast<int>( c.r ) * 16 - static_cast<int>( edgeDistance( g[ c.r ], c.i ) );
             } );
+            const auto clearPair = [ & ]( bool upperOnly ) {
+                for ( const Cell& k : clearOrder )
+                {
+                    if ( ( upperOnly && k.r <= half ) || !isFillerOrArmor( g[ k.r ][ k.i ] ) )
+                        continue;
+                    const std::size_t m = mirrorIndex( g[ k.r ], k.i );
+                    g[ k.r ][ k.i ] = kCodeNone;
+                    if ( m != k.i && isFillerOrArmor( g[ k.r ][ m ] ) )
+                        g[ k.r ][ m ] = kCodeNone;
+                    return true;
+                }
+                return false;
+            };
             for ( const Cell& c : lowerOrder )
             {
-                if ( countCode( g, kCodeYellow ) >= kMinYellow )
+                const uint32_t now = countCode( g, kCodeYellow );
+                if ( now >= kMinYellow )
                     break;
                 if ( c.r > half || g[ c.r ][ c.i ] != kCodeNone )
                     continue;
                 g[ c.r ][ c.i ] = kCodeYellow;
-                if ( countLive( g ) <= maxLive )
-                    continue;
-                bool cleared = false;
-                for ( const Cell& k : clearOrder )
+                const std::size_t m = mirrorIndex( g[ c.r ], c.i );
+                if ( m != c.i && g[ c.r ][ m ] == kCodeNone && now + 2u <= kMaxYellow )
+                    g[ c.r ][ m ] = kCodeYellow;
+                while ( countLive( g ) > maxLive )
                 {
-                    const int code = g[ k.r ][ k.i ];
-                    if ( k.r > half && isFillerOrArmor( code ) )
-                    {
-                        g[ k.r ][ k.i ] = kCodeNone;
-                        cleared = true;
+                    if ( !clearPair( true ) && !clearPair( false ) )
                         break;
-                    }
-                }
-                for ( const Cell& k : clearOrder )
-                {
-                    if ( cleared )
-                        break;
-                    if ( isFillerOrArmor( g[ k.r ][ k.i ] ) )
-                    {
-                        g[ k.r ][ k.i ] = kCodeNone;
-                        cleared = true;
-                    }
                 }
             }
         }
@@ -816,9 +824,11 @@ namespace LevelArchitect
             }
         }
 
-        // Converts every HP > 1 brick of the column nearest to centre x into AQUA.
-        inline void carveColumn( Grid& g, float centerX, unsigned short stage ) noexcept
+        // Converts the HP > 1 bricks of aligned column `col` (the nearest cell of each row, the left
+        // one on a staggered tie) and of their mirror cells into AQUA.
+        inline void carveColumnPair( Grid& g, uint32_t col, unsigned short stage ) noexcept
         {
+            const float centerX = kBrickWidthPx * static_cast<float>( col ) + kHalfWidthPx;
             for ( auto& row : g )
             {
                 float x = 0.0f;
@@ -835,8 +845,14 @@ namespace LevelArchitect
                     }
                     x += w;
                 }
-                if ( best < row.size() && isLiveBrick( row[ best ] ) && hpOf( row[ best ], stage ) > 1u )
-                    row[ best ] = kCodeAqua;
+                if ( best >= row.size() )
+                    continue;
+                const std::array<std::size_t, 2> pair { best, mirrorIndex( row, best ) };
+                for ( const std::size_t i : pair )
+                {
+                    if ( isLiveBrick( row[ i ] ) && hpOf( row[ i ], stage ) > 1u )
+                        row[ i ] = kCodeAqua;
+                }
             }
         }
 
@@ -847,8 +863,7 @@ namespace LevelArchitect
             const std::array<uint32_t, 7> columns { 6u, 2u, 4u, 0u, 5u, 3u, 1u };
             for ( const uint32_t c : columns )
             {
-                carveColumn( g, kBrickWidthPx * static_cast<float>( c ) + kHalfWidthPx, stage );
-                carveColumn( g, kBrickWidthPx * static_cast<float>( kMaxCols - 1u - c ) + kHalfWidthPx, stage );
+                carveColumnPair( g, c, stage );
                 if ( hasCeilingChannel( g, stage ) )
                     return;
             }
@@ -877,7 +892,7 @@ namespace LevelArchitect
                     const std::size_t m = mirrorIndex( g[ c.r ], c.i );
                     total -= hpOf( code, stage ) - 1u;
                     g[ c.r ][ c.i ] = kCodeAqua;
-                    if ( m != c.i && g[ c.r ][ m ] == code && total > maxEhp )
+                    if ( m != c.i && g[ c.r ][ m ] == code )
                     {
                         total -= hpOf( code, stage ) - 1u;
                         g[ c.r ][ m ] = kCodeAqua;
@@ -888,7 +903,8 @@ namespace LevelArchitect
     } // namespace detail
 
     // Pure validator checking every playability invariant (including per-level maxEhpFor).
-    inline ValidationResult validate( const Grid& grid, unsigned short level, unsigned short stage ) noexcept
+    // Not noexcept: the channel search allocates (std::bad_alloc propagates to the caller).
+    inline ValidationResult validate( const Grid& grid, unsigned short level, unsigned short stage )
     {
         ValidationResult v {};
         v.maxEhp = maxEhpFor( level, stage );

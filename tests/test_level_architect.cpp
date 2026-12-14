@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <limits>
 #include <set>
+#include <string>
 #include <vector>
 #include <gtest/gtest.h>
 
@@ -59,6 +60,35 @@ namespace
         return total;
     }
 
+    // Left-right mirror symmetry (a staggered row mirrors its full cells around the HALF lead).
+    bool isMirrorSymmetric( const Grid& grid )
+    {
+        for ( const auto& row : grid )
+        {
+            const std::size_t n = row.size();
+            const bool staggered = n > 0u && row.front() == BrickMechanics::kTypeHalf;
+            for ( std::size_t i = 0; i < n; ++i )
+            {
+                const std::size_t m = staggered ? ( ( i == 0u ) ? 0u : n - i ) : n - 1u - i;
+                if ( row[ i ] != row[ m ] )
+                    return false;
+            }
+        }
+        return true;
+    }
+
+    std::string dumpGrid( const Grid& grid )
+    {
+        std::string out;
+        for ( std::size_t r = grid.size(); r-- > 0u; )
+        {
+            for ( const int code : grid[ r ] )
+                out += static_cast<char>( '0' + code );
+            out += '\n';
+        }
+        return out;
+    }
+
     // A playable baseline grid (5 rows x 14 cols) that passes validate() at level 1, stage 0.
     Grid baselineGrid()
     {
@@ -102,6 +132,8 @@ TEST( LevelArchitectTest, AllArchetypesAndSweepSatisfyInvariants )
                                            << " red=" << v.redCount << " yellow=" << v.yellowCount
                                            << " purple=" << v.purpleCount << " channel=" << v.hasCeilingChannel
                                            << " widths=" << v.rowWidthsOk << " bottom=" << v.purpleBottomSafe;
+                    ASSERT_TRUE( isMirrorSymmetric( spec.grid ) ) << "seed=" << seed << " level=" << level
+                                                                   << " stage=" << stage << "\n" << dumpGrid( spec.grid );
                     EXPECT_EQ( spec.liveBricks, v.liveBricks );
                     EXPECT_EQ( spec.totalEhp, v.totalEhp );
                     EXPECT_TRUE( spec.hasCeilingChannel );
@@ -119,6 +151,7 @@ TEST( LevelArchitectTest, AllArchetypesAndSweepSatisfyInvariants )
     const auto spec = LevelArchitect::generate( 1, 0, heavy );
     const auto v = LevelArchitect::validate( spec.grid, 1, 0 );
     EXPECT_TRUE( v.valid );
+    EXPECT_TRUE( isMirrorSymmetric( spec.grid ) );
     EXPECT_EQ( v.maxEhp, 55u );
     EXPECT_LE( v.totalEhp, 55u );
     EXPECT_LE( v.liveBricks, 55u );
@@ -154,6 +187,7 @@ TEST( LevelArchitectTest, DifferentNeuralSignaturesVaryLayout )
         genome.neuralSignature = sig * 0x9E3779B97F4A7C15ull;
         const auto spec = LevelArchitect::generate( 2, 1, genome );
         EXPECT_TRUE( LevelArchitect::validate( spec.grid, 2, 1 ).valid );
+        EXPECT_TRUE( isMirrorSymmetric( spec.grid ) );
         layouts.insert( spec.grid );
     }
     EXPECT_GE( layouts.size(), 5u );
@@ -180,6 +214,8 @@ TEST( LevelArchitectTest, EscalationVsStabilizationGenomeDiverges )
             const auto lo = LevelArchitect::generate( level, kStage, stabilize, seed );
             ASSERT_TRUE( LevelArchitect::validate( hi.grid, level, kStage ).valid );
             ASSERT_TRUE( LevelArchitect::validate( lo.grid, level, kStage ).valid );
+            EXPECT_TRUE( isMirrorSymmetric( hi.grid ) );
+            EXPECT_TRUE( isMirrorSymmetric( lo.grid ) );
             ehpHigh += hi.totalEhp;
             ehpLow += lo.totalEhp;
             blueHigh += hi.blueCount;
@@ -210,6 +246,7 @@ TEST( LevelArchitectTest, NonFiniteAndOutOfRangeGenomeClampedSafely )
                 const auto spec = LevelArchitect::generate( level, stage, genome );
                 const auto v = LevelArchitect::validate( spec.grid, level, stage );
                 EXPECT_TRUE( v.valid ) << "x=" << x << " level=" << level << " stage=" << stage;
+                EXPECT_TRUE( isMirrorSymmetric( spec.grid ) );
                 EXPECT_LE( v.totalEhp, LevelArchitect::maxEhpFor( level, stage ) );
             }
         }
@@ -240,6 +277,25 @@ TEST( LevelArchitectTest, ValidatorCatchesBrokenMaps )
         const auto v = LevelArchitect::validate( g, 5, 4 );
         EXPECT_FALSE( v.hasCeilingChannel );
         EXPECT_FALSE( v.valid );
+    }
+    // Diagonal BLUE gap: holes at (1, 4) and (2, 5) touch only at a corner (0 px horizontal
+    // overlap), the 16 px ball cannot pass. The same wall with aligned holes is playable.
+    {
+        Grid g( 5, std::vector<int>( 14, 0 ) );
+        g[ 0 ] = { 3, 3, 3, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0 };
+        g[ 1 ].assign( 14, 7 );
+        g[ 2 ].assign( 14, 7 );
+        g[ 1 ][ 4 ] = 1;
+        g[ 2 ][ 5 ] = 1;
+        const auto v = LevelArchitect::validate( g, 5, 0 );
+        EXPECT_FALSE( v.hasCeilingChannel );
+        EXPECT_FALSE( v.valid );
+
+        g[ 2 ][ 5 ] = 7;
+        g[ 2 ][ 4 ] = 1;
+        const auto aligned = LevelArchitect::validate( g, 5, 0 );
+        EXPECT_TRUE( aligned.hasCeilingChannel );
+        EXPECT_TRUE( aligned.valid );
     }
     // More than 85 live bricks.
     {
@@ -315,6 +371,7 @@ TEST( LevelArchitectTest, StaggeredHalfRowFitsArenaWidth )
             {
                 const auto& genome = genomes[ seed % genomes.size() ];
                 const auto spec = LevelArchitect::generate( level, stage, genome, seed );
+                EXPECT_TRUE( isMirrorSymmetric( spec.grid ) );
                 for ( const auto& row : spec.grid )
                 {
                     EXPECT_LE( rowWidthPx( row ), LevelArchitect::kArenaWidthPx );
@@ -369,8 +426,32 @@ TEST( LevelArchitectTest, StageZeroToFourEhpBudgetRespected )
             {
                 const auto spec = LevelArchitect::generate( level, stage, heavy, seed );
                 EXPECT_EQ( spec.totalEhp, recomputeEhp( spec.grid, stage ) );
+                EXPECT_TRUE( isMirrorSymmetric( spec.grid ) );
                 EXPECT_LE( spec.totalEhp, LevelArchitect::maxEhpFor( level, stage ) );
             }
         }
     }
+}
+
+TEST( LevelArchitectTest, StaggeredRowSideGapsLinkSymmetrically )
+{
+    // A staggered BLUE wall (HALF lead + 13 full cells = 769.5 px) between two aligned BLUE walls.
+    // Its 28.5 px left HALF gap and 30.5 px right arena gap are both ball-wide openings that
+    // overlap the aligned edge columns 0 / 13 by 28.5 px.
+    const auto wallGrid = []( std::size_t openCol ) {
+        Grid g( 5, std::vector<int>( 14, 0 ) );
+        g[ 1 ].assign( 14, 7 );
+        g[ 1 ][ openCol ] = 0;
+        g[ 2 ].assign( 14, 7 );
+        g[ 2 ][ 0 ] = BrickMechanics::kTypeHalf;
+        g[ 3 ].assign( 14, 7 );
+        g[ 3 ][ openCol ] = 0;
+        return g;
+    };
+    EXPECT_LE( rowWidthPx( wallGrid( 0 )[ 2 ] ), LevelArchitect::kArenaWidthPx );
+    EXPECT_TRUE( LevelArchitect::validate( wallGrid( 0 ), 5, 4 ).hasCeilingChannel );
+    EXPECT_TRUE( LevelArchitect::validate( wallGrid( 13 ), 5, 4 ).hasCeilingChannel );
+    // Column 1 / 12 only meet full BLUE cells of the staggered wall.
+    EXPECT_FALSE( LevelArchitect::validate( wallGrid( 1 ), 5, 4 ).hasCeilingChannel );
+    EXPECT_FALSE( LevelArchitect::validate( wallGrid( 12 ), 5, 4 ).hasCeilingChannel );
 }
