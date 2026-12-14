@@ -917,10 +917,12 @@ CuratorInput scaleScenario(int t) {
     return in;
 }
 
-// Every readout of the two brains except the per-call spike count.
+// Every readout of the two brains except the diagnostics that depend on the call size: the per-call
+// spike count, and the running worst conservation error, which every call also samples at its end.
 void expectSameReadout(const CuratorStepResult& a, const CuratorStepResult& b) {
     CuratorStepResult x = a;
     x.total_spikes = b.total_spikes;
+    x.max_conservation_err = b.max_conservation_err;
     expectSameResult(x, b);
 }
 
@@ -945,6 +947,7 @@ TEST(Stage2, ScaleInvariance_25msVs200ms) {
     for (int t = 0; t < 12; ++t) {
         const CuratorInput in = scaleScenario(t);
         const CuratorStepResult rn = nominal.stepSync(kCuratorTick_ms, in);
+        SCOPED_TRACE(t);
         CuratorStepResult rs{};
         uint32_t scaled_spikes = 0;
         for (int k = 0; k < kSub; ++k) {
@@ -971,6 +974,10 @@ TEST(Stage2, ScaleInvariance_25msVs200ms) {
         EXPECT_EQ(windowOf(nominal), windowOf(scaled)) << "tick " << t;
         for (uint32_t n = 0; n < kCuratorNeurons; ++n) EXPECT_EQ(nominal.windowSpikes(n), nominal.lastTickSpikes(n));
         EXPECT_EQ(rn.total_spikes, scaled_spikes);
+        // Both tiers sample the conservation error after every slow step and at the end of each call;
+        // the slow steps are not aligned to the 25 ms calls, so the scaled brain samples a superset of
+        // the same (bit-exact) states and its running worst can only be equal or larger.
+        EXPECT_GE(rs.max_conservation_err, rn.max_conservation_err);
         expectSameReadout(rn, rs);
         EXPECT_LE(rn.max_conservation_err, 1e-9);
     }
@@ -1023,6 +1030,7 @@ TEST(Stage2, ScaleInvariance_25msVs200ms) {
     EXPECT_EQ(c.readoutWindowMs(), a.readoutWindowMs());
     for (uint32_t bit = 0; bit < kCuratorFlagBits; ++bit) EXPECT_EQ(c.flagHoldMs(bit), a.flagHoldMs(bit));
     for (int t = 0; t < 10; ++t) {
+        SCOPED_TRACE(t);
         const CuratorInput in = scaleScenario(t);
         expectSameResult(a.stepSync(kSubMs, in), c.stepSync(kSubMs, in));
     }
