@@ -1,6 +1,8 @@
 // ut_BioCoreCurator: headless tests of the Stage 3 Curator bridge (src/Shapes/BioCuratorBridge.*)
 // and of the bounded game modulators it drives (AiProtocols, StageDirector, robot paddle hints).
 // Concurrency is exercised only through the bridge's public API (its own worker).
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include "AiProtocols.hpp"
 #include "BallPhysics.hpp"
 #include "BioCore/BioCuratorBrain.hpp"
+#include "BioCore/BioMath.hpp"
 #include "BioCore/BionCodec.hpp"
 #include "BioCuratorBridge.hpp"
 #include "StageDirector.hpp"
@@ -1074,4 +1077,337 @@ TEST(BioCuratorBridge, LevelGenome_FiniteAndAdaptsToExperience) {
     const LevelGenome again = trainedGenome(skilledInput(), CURATOR_FLAG_REWARD);
     EXPECT_EQ(again.neuralSignature, skilled.neuralSignature);
     EXPECT_FLOAT_EQ(again.armorRatio, skilled.armorRatio);
+}
+
+// ------------------------------------------------------------------------------------------------
+// Scaled (25 ms) tier on a slow 2-core CPU: the life-lost relief decays on 30 s of WALL time (not
+// 8 x 30 s), stays frozen without fresh input, is released quickly by x4+ / skill-shot streaks, and
+// the Flow speed scale rebounds above 1.0 with a dominant modulator while still at the 25 ms floor.
+// ------------------------------------------------------------------------------------------------
+namespace {
+
+// Keeps the watchdog at the 25 ms floor: EMA CPU cost between the 80 ms recovery threshold and
+// the 160 ms budget, never above the 250 ms single-tick limit.
+constexpr double kScaledCostMs = 120.0;
+
+// Confident play: x7 resonance chain (resonanceNorm = (7 - 1) / 7), a fresh skill shot, no breach.
+InputSnapshot streakInput() {
+    InputSnapshot in{};
+    in.brickBreakRate = 8.0;
+    in.resonanceNorm = 6.0 / 7.0;
+    in.dryBouncePressure = 0.0;
+    in.breachImpulse = 0.0;
+    in.skillShotImpulse = 0.9;
+    in.recordGapNorm = 0.2;
+    in.stageIndex = 2;
+    return in;
+}
+
+}  // namespace
+
+TEST(BioCuratorBridge, Scaled25ms_WallTimeReliefAndPositiveRebound) {
+    // Pure streak rules: x4+ (3 / 7) or a skill shot > 0.6, never with a breach / LIFE_LOST / PUNISH.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_FALSE(isPositiveStreak(calmInput()));   // x2-ish resonance 0.3, skill shot 0.5
+    InputSnapshot s = calmInput();
+    s.resonanceNorm = 3.0 / 7.0;   // x4
+    EXPECT_TRUE(isPositiveStreak(s));
+    s.resonanceNorm = 2.0 / 7.0;   // x3
+    EXPECT_FALSE(isPositiveStreak(s));
+    s.skillShotImpulse = 0.61;
+    EXPECT_TRUE(isPositiveStreak(s));
+    s.breachImpulse = 0.2;
+    EXPECT_FALSE(isPositiveStreak(s));
+    s.breachImpulse = nan;
+    EXPECT_FALSE(isPositiveStreak(s));
+    s = streakInput();
+    EXPECT_TRUE(isPositiveStreak(s));
+    s.flags = CURATOR_FLAG_REWARD;
+    EXPECT_TRUE(isPositiveStreak(s));
+    s.flags = CURATOR_FLAG_LIFE_LOST;
+    EXPECT_FALSE(isPositiveStreak(s));
+    s.flags = CURATOR_FLAG_PUNISH;
+    EXPECT_FALSE(isPositiveStreak(s));
+    s = streakInput();
+    s.resonanceNorm = nan;
+    s.skillShotImpulse = nan;
+    EXPECT_FALSE(isPositiveStreak(s));
+    EXPECT_NEAR(erodeStreakRelief(1.0f, 200.0), 0.72f, 0.005f);
+    EXPECT_NEAR(erodeStreakRelief(0.8f, 200.0), 0.8f * std::exp(-200.0f / static_cast<float>(kStreakReliefTauMs)), 1e-6f);
+    EXPECT_FLOAT_EQ(erodeStreakRelief(0.5f, 0.0), 0.5f);
+    EXPECT_FLOAT_EQ(erodeStreakRelief(0.5f, nan), 0.5f);
+    EXPECT_FLOAT_EQ(erodeStreakRelief(std::numeric_limits<float>::quiet_NaN(), 200.0), 0.0f);
+
+    BioCuratorBridge b;
+    ASSERT_TRUE(b.openForTest(BridgeConfig{}));
+    const InputSnapshot calm = calmInput();
+    CuratorAdvice a{};
+    for (int i = 0; i < 3; ++i) a = b.stepForTest(calm, kSingleTickLimitMs + 50.0);   // 100 -> 50 -> 25 ms
+    ASSERT_EQ(b.bioDurationMs(), 25.0);
+    auto stepScaled = [&](const InputSnapshot& in, bool fresh) {
+        const CuratorAdvice r = b.stepForTest(in, kScaledCostMs, fresh);
+        EXPECT_TRUE(r.active);
+        EXPECT_EQ(r.tier, WatchdogTier::Scaled);
+        EXPECT_EQ(b.bioDurationMs(), 25.0);
+        EXPECT_GE(r.ballSpeedScale, kBallSpeedScaleMin);
+        EXPECT_LE(r.ballSpeedScale, kBallSpeedScaleMax);
+        return r;
+    };
+    for (int i = 0; i < 10; ++i) a = stepScaled(calm, true);
+
+    // Three lives lost during NEWROUND (no fresh snapshot): the latch saturates, the speed drops.
+    InputSnapshot lost = calm;
+    lost.breachImpulse = 1.0;
+    lost.flags = CURATOR_FLAG_LIFE_LOST | CURATOR_FLAG_PUNISH;
+    for (int i = 0; i < 3; ++i) a = stepScaled(lost, false);
+    EXPECT_FLOAT_EQ(b.struggleReliefForTest(), 1.0f);
+    // Pause / countdown at the 25 ms floor: frozen, whatever the number of ticks.
+    for (int i = 0; i < 12; ++i) {
+        a = stepScaled(calm, false);
+        EXPECT_FLOAT_EQ(b.struggleReliefForTest(), 1.0f);
+    }
+    EXPECT_LT(a.ballSpeedScale, 0.90f);
+
+    // Calm fresh play (no streak): 30 s wall-time decay, 200 ms of wall time per 25 ms tick.
+    const float r0 = b.struggleReliefForTest();
+    constexpr int kCalmTicks = 25;   // 5 s of wall time
+    for (int i = 0; i < kCalmTicks; ++i) a = stepScaled(calm, true);
+    const float wallDecayed = r0 * std::exp(-static_cast<float>(kCalmTicks * kTickPeriodMs) / 30000.0f);
+    const float bioDecayed = r0 * std::exp(-static_cast<float>(kCalmTicks * 25.0) / 30000.0f);
+    EXPECT_NEAR(b.struggleReliefForTest(), wallDecayed, 1e-4f);
+    EXPECT_LT(b.struggleReliefForTest(), bioDecayed - 0.1f) << "relief decays on the 8x stretched biological clock";
+    std::printf("[curator] Scaled 25 ms: relief after %d s of calm play %.4f (wall-time tau 30 s: %.4f, bio-time: %.4f)\n",
+                static_cast<int>(kCalmTicks * kTickPeriodMs / 1000.0), b.struggleReliefForTest(), wallDecayed, bioDecayed);
+
+    // x7 / skill-shot streak: x0.72 per 200 ms tick on top of the 30 s decay.
+    const float before = b.struggleReliefForTest();
+    a = stepScaled(streakInput(), true);
+    EXPECT_NEAR(b.struggleReliefForTest(),
+                before * std::exp(-static_cast<float>(kTickPeriodMs) / 30000.0f) *
+                    std::exp(-static_cast<float>(kTickPeriodMs / kStreakReliefTauMs)),
+                1e-4f);
+    int streakTicks = 1;
+    while (b.struggleReliefForTest() >= 0.05f && streakTicks < 40) {
+        a = stepScaled(streakInput(), true);
+        ++streakTicks;
+    }
+    EXPECT_LE(streakTicks, 12) << "the streak must release the relief within ~2.5 s";
+    // A breach in flight stops the erosion; a fresh skill shot at low resonance resumes it.
+    a = stepScaled(lost, false);
+    const float relatched = b.struggleReliefForTest();
+    InputSnapshot breachy = streakInput();
+    breachy.breachImpulse = 0.5;
+    a = stepScaled(breachy, true);
+    EXPECT_NEAR(b.struggleReliefForTest(), relatched * std::exp(-static_cast<float>(kTickPeriodMs) / 30000.0f), 1e-5f);
+    InputSnapshot skill = calm;
+    skill.resonanceNorm = 0.0;
+    skill.skillShotImpulse = 0.9;
+    const float preSkill = b.struggleReliefForTest();
+    a = stepScaled(skill, true);
+    EXPECT_LT(b.struggleReliefForTest(), 0.75f * preSkill);
+    while (b.struggleReliefForTest() >= 0.05f && streakTicks < 80) {
+        a = stepScaled(streakInput(), true);
+        ++streakTicks;
+    }
+    EXPECT_LT(b.struggleReliefForTest(), 0.05f);
+
+    // Hot streak still at the 25 ms floor: the speed scale rebounds above 1.0 with a dominant modulator.
+    constexpr int kHotTicks = 75;   // 15 s of wall time, 1.875 s of biological time
+    float peak = 0.0f;
+    int reboundAt = -1, above = 0, dominant = 0;
+    for (int i = 0; i < kHotTicks; ++i) {
+        a = stepScaled(streakInput(), true);
+        const bool rebound = a.ballSpeedScale > 1.0f && a.dominantModulator != ModulatorHint::None;
+        if (rebound && reboundAt < 0) reboundAt = i;
+        above += a.ballSpeedScale > 1.0f ? 1 : 0;
+        dominant += a.dominantModulator != ModulatorHint::None ? 1 : 0;
+        peak = (std::max)(peak, a.ballSpeedScale);
+    }
+    std::printf("[curator] Scaled 25 ms rebound: first > 1.0 with a dominant modulator after %d streak ticks; peak ballSpeedScale "
+                "%.3f, %d / %d ticks above 1.0, %d with a dominant modulator\n",
+                reboundAt + 1, peak, above, kHotTicks, dominant);
+    EXPECT_GE(reboundAt, 0) << "no Flow rebound above 1.0 with a dominant modulator in the Scaled tier";
+    EXPECT_GT(peak, 1.02f);
+    EXPECT_LE(peak, kBallSpeedScaleMax);
+    EXPECT_GT(above, kHotTicks / 3);
+    EXPECT_EQ(a.tier, WatchdogTier::Scaled);
+    EXPECT_EQ(b.bioDurationMs(), 25.0);
+    b.stop();
+}
+
+// ------------------------------------------------------------------------------------------------
+// Tier 2 deterministic fuzzer (BioCore::BioRng): 50,000 iterations of the speed-control state
+// machine (fresh / stale ticks, one-shot flags, streak bursts, wall-time jitter, NaN / Inf), with the
+// real bridge (Nominal <-> Scaled <-> Cooldown) and representative brain sub-steps interleaved.
+// ------------------------------------------------------------------------------------------------
+TEST(BioCuratorBridge, Fuzz_50kSteps_NoNaN_Bounded_Conserved) {
+    constexpr int kSteps = 50000;
+    constexpr int kBridgeEvery = 400;   // 125 real bridge ticks
+    constexpr int kBrainEvery = 200;    // 250 brain sub-steps
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    BioCore::BioRng rng(0xF022A5EEDull);
+    const auto uni = [&rng] { return rng.nextUniform01(); };
+    const auto pick = [&uni](double lo, double hi) { return lo + (hi - lo) * uni(); };
+    // Mostly in range, sometimes out of range, rarely non-finite (per-mille rate `bad`).
+    const auto wild = [&](double lo, double hi, double bad) {
+        const double u = uni();
+        if (u < bad) return nan;
+        if (u < 2.0 * bad) return (u < 1.5 * bad) ? inf : -inf;
+        if (u < 0.05) return pick(lo - 2.0, hi + 2.0);
+        return pick(lo, hi);
+    };
+    const auto snapshot = [&](double bad) {
+        InputSnapshot in{};
+        in.brickBreakRate = wild(0.0, 20.0, bad);
+        in.resonanceNorm = wild(0.0, 1.0, bad);
+        in.dryBouncePressure = wild(0.0, 1.0, bad);
+        in.breachImpulse = uni() < 0.2 ? wild(0.0, 1.0, bad) : 0.0;
+        in.skillShotImpulse = wild(0.0, 1.0, bad);
+        in.recordGapNorm = wild(0.0, 1.0, bad);
+        in.stageIndex = static_cast<uint32_t>(uni() * 14.0);
+        uint32_t flags = 0;
+        for (uint32_t bit = 0; bit < 4u; ++bit) flags |= (uni() < 0.04) ? (1u << bit) : 0u;
+        in.flags = static_cast<uint8_t>(flags);
+        if (uni() < 0.15) {   // streak burst: x4+ chain or a fresh skill shot, no breach
+            in.resonanceNorm = pick(kStreakResonanceMin, 1.0);
+            in.skillShotImpulse = pick(0.0, 1.0);
+            in.breachImpulse = 0.0;
+        }
+        return in;
+    };
+    const auto expectGenome = [](const LevelGenome& g) {
+        const float axes[] = {g.density, g.armorRatio, g.redClusterRatio, g.purpleRatio,
+                              g.yellowRatio, g.tunnelOpenness, g.archetypeBias};
+        for (const float v : axes) {
+            ASSERT_TRUE(std::isfinite(v));
+            ASSERT_GE(v, 0.0f);
+            ASSERT_LE(v, 1.0f);
+        }
+    };
+
+    float relief = 0.0f;
+    float smoothed = kBallSpeedScaleNeutral;
+    uint32_t streaks = 0;
+    BioCuratorBridge bridge;
+    ASSERT_TRUE(bridge.openForTest(BridgeConfig{}));
+    std::array<uint32_t, 4> tiers{};
+    uint32_t reopened = 0, bridgeTicks = 0, brainSteps = 0;
+    BioCore::BioCuratorBrain brain(0xF022ull);
+    const double subMs[] = {0.05, 0.5, 2.5, 5.0, 12.5, 25.0};
+    const auto t0 = std::chrono::steady_clock::now();
+
+    for (int i = 0; i < kSteps; ++i) {
+        const InputSnapshot in = snapshot(0.01);
+        const bool fresh = uni() < 0.8;
+        double wallMs = pick(kMinYieldMs, 2.0 * kTickPeriodMs);
+        const double jitter = uni();
+        if (jitter < 0.005) wallMs = nan;
+        if (jitter >= 0.005 && jitter < 0.01) wallMs = -wallMs;
+
+        // 1. Pure speed control, exactly as the worker runs it.
+        relief = latchStruggleRelief(relief, in.flags);
+        if (fresh) {
+            relief = decayStruggleRelief(relief, wallMs);
+            if (isPositiveStreak(in)) {
+                relief = erodeStreakRelief(relief, wallMs);
+                ++streaks;
+            }
+        }
+        ASSERT_TRUE(std::isfinite(relief)) << "step " << i;
+        ASSERT_GE(relief, 0.0f);
+        ASSERT_LE(relief, 1.0f);
+        const int vote = static_cast<int>(uni() * 5.0) - 2;
+        const float target = computeTargetBallSpeedScale(static_cast<float>(wild(-1.0, 1.0, 0.01)), vote,
+                                                         static_cast<float>(wild(0.0, 1.0, 0.01)),
+                                                         static_cast<float>(wild(0.0, 1.0, 0.01)), relief);
+        ASSERT_TRUE(std::isfinite(target));
+        ASSERT_GE(target, kBallSpeedScaleMin);
+        ASSERT_LE(target, kBallSpeedScaleMax);
+        smoothed = smoothBallSpeedScale(smoothed, target, wallMs);
+        ASSERT_TRUE(std::isfinite(smoothed)) << "step " << i;
+        ASSERT_GE(smoothed, kBallSpeedScaleMin);
+        ASSERT_LE(smoothed, kBallSpeedScaleMax);
+        InputSnapshot stale = in;
+        decayStaleImpulses(stale, wallMs);
+        if (std::isfinite(wallMs) && wallMs > 0.0) {
+            ASSERT_TRUE(std::isfinite(stale.breachImpulse));
+            ASSERT_TRUE(std::isfinite(stale.skillShotImpulse));
+            ASSERT_GE(stale.breachImpulse, 0.0);
+            ASSERT_GE(stale.skillShotImpulse, 0.0);
+        }
+
+        // 2. The real bridge: Nominal <-> Scaled <-> Cooldown transitions, NaN / Inf observations.
+        if (i % kBridgeEvery == 0) {
+            const double u = uni();
+            double cost = kScaledCostMs;                    // hold the tier
+            if (u < 0.40) cost = kSingleTickLimitMs + 50.0;  // scale down
+            if (u >= 0.75 && u < 0.85) cost = 10.0;         // recover toward Nominal
+            if (u >= 0.85 && u < 0.93) cost = kOverrunMs + 100.0;   // overrun at the floor -> Cooldown
+            if (u >= 0.93) cost = kCooldownMs / 2.0;       // count a Cooldown down
+            const CuratorAdvice a = bridge.stepForTest(snapshot(0.004), cost, fresh);
+            ++bridgeTicks;
+            ++tiers[static_cast<std::size_t>(a.tier)];
+            ASSERT_FALSE(bridge.numericalFault()) << "conservation fault at bridge tick " << bridgeTicks;
+            ASSERT_TRUE(std::isfinite(a.ballSpeedScale));
+            ASSERT_GE(a.ballSpeedScale, kBallSpeedScaleMin);
+            ASSERT_LE(a.ballSpeedScale, kBallSpeedScaleMax);
+            ASSERT_TRUE(std::isfinite(a.stagePressureBias));
+            ASSERT_GE(a.stagePressureBias, -1.0f);
+            ASSERT_LE(a.stagePressureBias, 1.0f);
+            expectGenome(a.levelGenome);
+            const float r = bridge.struggleReliefForTest();
+            ASSERT_TRUE(std::isfinite(r));
+            ASSERT_GE(r, 0.0f);
+            ASSERT_LE(r, 1.0f);
+            if (!a.active) {
+                ASSERT_EQ(a.ballSpeedScale, kBallSpeedScaleNeutral);
+                ASSERT_EQ(a.levelGenome.neuralSignature, 0u);
+            }
+            if (bridge.watchdogTier() == WatchdogTier::Disabled) {   // a new session keeps fuzzing
+                ASSERT_TRUE(bridge.openForTest(BridgeConfig{}));
+                ++reopened;
+            }
+        }
+
+        // 3. Representative brain sub-steps (0.05 .. 25 ms), raw observations incl. NaN / Inf.
+        if (i % kBrainEvery == 0) {
+            BioCore::CuratorInput ci{};
+            ci.brick_break_rate = in.brickBreakRate;
+            ci.resonance_norm = in.resonanceNorm;
+            ci.dry_bounce_pressure = in.dryBouncePressure;
+            ci.breach_impulse = in.breachImpulse;
+            ci.skill_shot_impulse = in.skillShotImpulse;
+            ci.record_gap_norm = in.recordGapNorm;
+            ci.stage_index = in.stageIndex;
+            ci.flags = in.flags;
+            const BioCore::CuratorStepResult r = brain.stepSync(subMs[static_cast<std::size_t>(uni() * 6.0) % 6u], ci);
+            ++brainSteps;
+            ASSERT_TRUE(std::isfinite(r.mean_firing_rate_hz) && std::isfinite(r.synchrony_index) &&
+                        std::isfinite(r.stage_pressure_bias) && std::isfinite(r.da_level) && std::isfinite(r.serotonin_level) &&
+                        std::isfinite(r.ecb_level) && std::isfinite(r.ne_level));
+            ASSERT_GE(r.stage_pressure_bias, -1.0);
+            ASSERT_LE(r.stage_pressure_bias, 1.0);
+            ASSERT_GE(r.synchrony_index, 0.0);
+            ASSERT_LE(r.synchrony_index, 1.0);
+            ASSERT_LE(r.max_conservation_err, 1e-9);
+            ASSERT_LE(brain.conservationErrorNow(), 1e-9) << "brain step " << brainSteps;
+            ASSERT_LE(brain.readoutWindowMs(), BioCore::kCuratorTick_ms);
+            for (uint32_t bit = 0; bit < BioCore::kCuratorFlagBits; ++bit) {
+                ASSERT_GE(brain.flagHoldMs(bit), 0.0);
+                ASSERT_LE(brain.flagHoldMs(bit), BioCore::kCuratorFlagHold_ms);
+            }
+        }
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[curator] fuzz: %d steps in %.0f ms, %u streak ticks, %u bridge ticks (Nominal %u / Scaled %u / Cooldown %u / "
+                "Disabled %u, %u re-opened), %u brain sub-steps, worst conservation %.3e\n",
+                kSteps, ms, streaks, bridgeTicks, tiers[0], tiers[1], tiers[2], tiers[3], reopened, brainSteps,
+                brain.worstConservationError());
+    EXPECT_GT(streaks, 1000u);
+    EXPECT_GT(tiers[static_cast<std::size_t>(WatchdogTier::Nominal)], 0u);
+    EXPECT_GT(tiers[static_cast<std::size_t>(WatchdogTier::Scaled)], 0u);
+    EXPECT_GT(tiers[static_cast<std::size_t>(WatchdogTier::Cooldown)], 0u);
+    EXPECT_LE(brain.worstConservationError(), 1e-9);
+    bridge.stop();
 }

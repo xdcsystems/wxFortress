@@ -171,14 +171,42 @@ namespace BioCurator
         return r;
     }
 
-    // Relief decay over biological time (30 s time constant). Called only for fresh input, i.e.
-    // during active play, so a pause or a launch countdown never erodes it.
-    inline float decayStruggleRelief( float relief, double bioMs ) noexcept
+    // Relief decay (30 s time constant). The bridge passes the active wall-time tick period, never
+    // the watchdog's biological duration, so the 30 s hold out is real seconds in every tier. Called
+    // only for fresh input, i.e. during active play, so a pause or a launch countdown never erodes it.
+    inline float decayStruggleRelief( float relief, double dtMs ) noexcept
     {
         const float r = std::isfinite( relief ) ? std::clamp( relief, 0.0f, 1.0f ) : 0.0f;
-        if ( !std::isfinite( bioMs ) || bioMs <= 0.0 )
+        if ( !std::isfinite( dtMs ) || dtMs <= 0.0 )
             return r;
-        return r * std::exp( -static_cast<float>( bioMs ) / 30000.0f );
+        return r * std::exp( -static_cast<float>( dtMs ) / 30000.0f );
+    }
+
+    // Positive streak (Flow sawtooth rebound): a confident stretch of play releases the residual
+    // life-lost relief much faster than the 30 s decay. A streak is a fresh snapshot with no
+    // LIFE_LOST / PUNISH flag and no breach in flight, on an x4+ resonance chain (resonanceNorm =
+    // (mult - 1) / 7, so x4 = 0.4286; x3 = 0.2857 stays out) or right after a skill shot.
+    inline constexpr double kStreakResonanceMin = 0.42;
+    inline constexpr double kStreakSkillShotMin = 0.6;
+    inline constexpr double kStreakBreachMax = 0.1;
+    inline constexpr double kStreakReliefTauMs = 610.0; // x0.72 per 200 ms streak tick
+
+    inline bool isPositiveStreak( const InputSnapshot& in ) noexcept
+    {
+        if ( ( in.flags & ( CURATOR_FLAG_LIFE_LOST | CURATOR_FLAG_PUNISH ) ) != 0u )
+            return false;
+        if ( !( in.breachImpulse < kStreakBreachMax ) ) // NaN is never a streak
+            return false;
+        return in.resonanceNorm >= kStreakResonanceMin || in.skillShotImpulse > kStreakSkillShotMin;
+    }
+
+    // Extra relief erosion over dtMs of wall time during a positive streak.
+    inline float erodeStreakRelief( float relief, double dtMs ) noexcept
+    {
+        const float r = std::isfinite( relief ) ? std::clamp( relief, 0.0f, 1.0f ) : 0.0f;
+        if ( !std::isfinite( dtMs ) || dtMs <= 0.0 )
+            return r;
+        return r * std::exp( -static_cast<float>( dtMs / kStreakReliefTauMs ) );
     }
 
     // Linear fade times of the one-shot observation impulses (the game decays them at this rate
@@ -204,17 +232,18 @@ namespace BioCurator
 
     // Time-invariant asymmetric EMA of the speed scale: fast down (tau 460 ms, alpha ~0.35 per
     // 200 ms), slow up (tau 1230 ms, alpha ~0.15 per 200 ms). One 200 ms step equals four 50 ms
-    // steps toward the same target, so the watchdog tier does not change the response.
-    inline float smoothBallSpeedScale( float smoothed, float target, double bioMs ) noexcept
+    // steps toward the same target. The bridge feeds it the wall-time tick period, so the response
+    // is the same in wall-clock seconds in every watchdog tier.
+    inline float smoothBallSpeedScale( float smoothed, float target, double dtMs ) noexcept
     {
         const float cur = std::isfinite( smoothed ) ? std::clamp( smoothed, kBallSpeedScaleMin, kBallSpeedScaleMax )
                                                     : kBallSpeedScaleNeutral;
         const float tgt = std::isfinite( target ) ? std::clamp( target, kBallSpeedScaleMin, kBallSpeedScaleMax )
                                                   : kBallSpeedScaleNeutral;
-        if ( !std::isfinite( bioMs ) || bioMs <= 0.0 )
+        if ( !std::isfinite( dtMs ) || dtMs <= 0.0 )
             return cur;
         const float tauMs = ( tgt < cur ) ? 460.0f : 1230.0f;
-        const float alpha = 1.0f - std::exp( -static_cast<float>( bioMs ) / tauMs );
+        const float alpha = 1.0f - std::exp( -static_cast<float>( dtMs ) / tauMs );
         return std::clamp( cur + alpha * ( tgt - cur ), kBallSpeedScaleMin, kBallSpeedScaleMax );
     }
 
@@ -292,7 +321,8 @@ namespace BioCurator
             // ---- Deterministic test hooks (no worker thread; the caller plays the worker) -----
             // Builds the brain and runs the worker's startup (load / backup restore) synchronously.
             bool openForTest( const BridgeConfig& cfg );
-            // One worker tick with a simulated wall time instead of the measured one. While in
+            // One worker tick with a simulated wall time instead of the measured one (the CPU cost
+            // the watchdog sees; the speed-control pacing uses the nominal kTickPeriodMs). While in
             // Cooldown the simulated wall time counts down the cooldown instead of stepping.
             // freshInput == false plays a tick without a new snapshot (pause / countdown): like the
             // worker it re-feeds the last fresh snapshot with faded impulses; only in.flags is used.

@@ -171,6 +171,12 @@ constexpr bool curatorSproutAllowed(CuratorModule pre, CuratorModule post) noexc
 inline constexpr uint32_t kMaxSproutsPerConsolidation = 4;
 inline constexpr uint32_t kMaxContactsPerPair = 3;
 inline constexpr std::size_t kMaxNeuromodTargets = 64;
+// Rolling readout window (40 x 5 ms = exactly one nominal 200 ms tick) and one-shot flag holds.
+inline constexpr uint32_t kReadoutBins = kCuratorReadoutBins;
+inline constexpr double kReadoutBin_ms = kCuratorReadoutBin_ms;
+inline constexpr std::size_t kFlagHoldSlots = kCuratorFlagBits;
+static_assert(static_cast<double>(kReadoutBins) * kReadoutBin_ms == kCuratorTick_ms, "window must span one tick");
+static_assert(kReadoutBins <= 64u, "the window bit mask is a uint64_t");
 
 struct CuratorState {
     explicit CuratorState(const BioEngineConfig& cfg) : engine(cfg) {}
@@ -198,9 +204,17 @@ struct CuratorState {
     // Spike detection and per-tick statistics.
     std::array<uint8_t, kN> above{};
     std::array<uint32_t, kN> tick_spikes{};
-    std::array<uint64_t, kN> tick_bins{};
     std::array<uint32_t, kN> slow_spikes{};
     uint64_t last_slow_step = 0;
+    // Rolling 200 ms biological readout window (fixed size, never allocates). win_head is the bin
+    // being filled; it advances before the fast step that starts a new 5 ms bin, so after any
+    // whole number of 5 ms the 40 bins hold exactly the latest 200 ms. Saturating counts.
+    uint32_t win_head = 0;
+    double win_bin_elapsed_ms = 0.0;   // biological time already in the head bin
+    double win_total_ms = 0.0;         // biological time covered by the window (<= 200 ms)
+    std::array<std::array<uint8_t, kReadoutBins>, kN> win_bin_spikes{};
+    // Remaining biological hold (ms) of the one-shot flags REWARD / PUNISH / STAGE_CLEARED / LIFE_LOST.
+    std::array<double, kFlagHoldSlots> flag_hold_ms{};
     // Neuromodulator pools (mM) and normalized noradrenaline.
     double da_mM = 0.0;
     double ht_mM = 0.0;

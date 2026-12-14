@@ -15,6 +15,10 @@
 // pools are updated from the VTA / DRN spikes (dopamine is written to M2 / M3 / VTA segments only,
 // never to the LC_Salience somata).
 //
+// Scale invariance (watchdog tiers 200 / 100 / 50 / 25 ms per call): one-shot flags are held for
+// 200 ms of biological time, and the votes / tactic / pressure / synchrony / salience readouts
+// come from a rolling 40 x 5 ms window of the latest 200 ms of spikes, never from one call alone.
+//
 // Ion conservation: the kicks move Na+ between a segment and its own shell, the shells exchange
 // with the counted reservoir, and retireSynapse() / rebindSynapse() move the bouton Ca2+ excess
 // back to its extracellular shell exactly: BioEngine::conservedAmount() is invariant.
@@ -55,8 +59,6 @@ constexpr double kSpareDelay_ms = 1.0;
 constexpr double kSproutDelay_ms = 1.5;
 constexpr double kSproutWeightExc = 0.45;
 constexpr double kSproutWeightInh = 0.3;
-constexpr double kBinMin_ms = 5.0;
-constexpr int kBins = 64;
 
 // Volume transmission.
 constexpr double kDaPerSpike_mM = 8.0e-5;
@@ -70,6 +72,14 @@ constexpr double kDaRef_mM = 2.0e-4;     // normalized level 0.5 at the tonic re
 constexpr double kHtRef_mM = 5.0e-5;
 constexpr double kEcbRef_mM = 2.5e-4;
 constexpr double kDominantMin = 0.6;
+// Sustained resonance (x4+ chain: resonance_norm = (mult - 1) / 7 >= 3 / 7) adds a gentle tonic VTA
+// drive, ramping linearly from the x4 threshold to kVtaStreak_hz at x8.
+constexpr double kVtaStreakResMin = 0.42;
+constexpr double kVtaStreak_hz = 48.0;
+constexpr uint32_t kCuratorWinMagic = 0x31575243u;   // "CRW1": readout window + flag holds tail
+static_assert(CURATOR_FLAG_REWARD == 1u << 0 && CURATOR_FLAG_PUNISH == 1u << 1 && CURATOR_FLAG_STAGE_CLEARED == 1u << 2 &&
+                  CURATOR_FLAG_LIFE_LOST == 1u << 3 && detail::kFlagHoldSlots == 4u,
+              "flag bit b is hold slot b");
 
 // Background kick width.
 constexpr double kKick_ms = 2.0;
@@ -299,13 +309,15 @@ std::unique_ptr<CuratorState> buildPreset(uint64_t seed) {
 // Stage 1 blueprints enter depolarization block under sustained DC). Near threshold, synaptic
 // excitation turns sub-threshold kicks into spikes and inhibition vetoes them. Game features
 // modulate the per-neuron kick rates (Hz); the BioRng draws keep the run deterministic.
+// One-shot flags are read from their biological holds (armed by stepSync), not from in.flags.
 void applyInput(CuratorState& st, const CuratorInput& in) noexcept {
     const double bb = clampValue(std::isfinite(in.brick_break_rate) ? in.brick_break_rate / 10.0 : 0.0, 0.0, 2.0);
     const double res = clamp01(in.resonance_norm), dry = clamp01(in.dry_bounce_pressure);
     const double br = clamp01(in.breach_impulse), sk = clamp01(in.skill_shot_impulse), gap = clamp01(in.record_gap_norm);
     const double stage = static_cast<double>((std::min)(in.stage_index, 10u)) / 10.0;
-    const bool reward = (in.flags & CURATOR_FLAG_REWARD) != 0u, punish = (in.flags & CURATOR_FLAG_PUNISH) != 0u;
-    const bool cleared = (in.flags & CURATOR_FLAG_STAGE_CLEARED) != 0u, lost = (in.flags & CURATOR_FLAG_LIFE_LOST) != 0u;
+    const bool reward = st.flag_hold_ms[0] > 0.0, punish = st.flag_hold_ms[1] > 0.0;
+    const bool cleared = st.flag_hold_ms[2] > 0.0, lost = st.flag_hold_ms[3] > 0.0;
+    const double streak = res >= kVtaStreakResMin ? (res - kVtaStreakResMin) / (1.0 - kVtaStreakResMin) : 0.0;
 
     std::array<double, kN> hz{};
     for (uint32_t n = 0; n < kN; ++n) hz[n] = kCuratorCells[n].base_hz;
@@ -318,7 +330,7 @@ void applyInput(CuratorState& st, const CuratorInput& in) noexcept {
     hz[12] += 14.0 * br + 5.0 * dry;            // Defense column
     hz[13] += 6.0 * gap + 5.0 * stage;          // Stage escalators
     hz[14] += 6.0 * gap + 5.0 * stage;
-    const double vta = 8.0 * sk + (reward ? kVtaReward_hz : 0.0);
+    const double vta = 8.0 * sk + kVtaStreak_hz * streak + (reward ? kVtaReward_hz : 0.0);
     hz[16] = (std::max)(0.0, hz[16] + vta - (punish ? 3.5 : 0.0));   // reward burst / punishment pause
     hz[17] = (std::max)(0.0, hz[17] + vta - (punish ? 3.5 : 0.0));
     hz[18] += 4.0 * res + (cleared ? 8.0 : 0.0);
@@ -360,15 +372,40 @@ void onSlowStep(CuratorState& st, double dt_slow) noexcept {
     for (uint32_t k = 0; k < st.n_ht_targets; ++k) e.cold()[st.ht_targets[k]].neurotransmitter[NT_SEROTONIN] = st.ht_mM;
 }
 
-CuratorStepResult makeResult(CuratorState& st, double dur_ms, double tick_err) noexcept {
+// Window readout of one neuron: spike count and the bit mask of its active 5 ms bins.
+uint32_t windowCount(const CuratorState& st, uint32_t n) noexcept {
+    uint32_t c = 0;
+    for (const uint8_t v : st.win_bin_spikes[n]) c += v;
+    return c;
+}
+
+uint64_t windowMask(const CuratorState& st, uint32_t n) noexcept {
+    uint64_t m = 0;
+    for (uint32_t i = 0; i < detail::kReadoutBins; ++i) {
+        if (st.win_bin_spikes[n][i] != 0u) m |= uint64_t{1} << i;
+    }
+    return m;
+}
+
+// total_spikes: the somatic spikes of this call. Every other spike readout is taken from the
+// rolling 200 ms window, so a 25 ms call sees the same evidence as a 200 ms one.
+CuratorStepResult makeResult(CuratorState& st, double tick_err) noexcept {
     CuratorStepResult r;
-    const double dur_s = dur_ms > 0.0 ? dur_ms * 1e-3 : 1.0;
-    for (uint32_t n = 0; n < kN; ++n) r.total_spikes += st.tick_spikes[n];
-    r.mean_firing_rate_hz = static_cast<double>(r.total_spikes) / (static_cast<double>(kN) * dur_s);
+    std::array<uint32_t, kN> win{};
+    std::array<uint64_t, kN> mask{};
+    uint32_t win_total = 0;
+    for (uint32_t n = 0; n < kN; ++n) {
+        r.total_spikes += st.tick_spikes[n];
+        win[n] = windowCount(st, n);
+        mask[n] = windowMask(st, n);
+        win_total += win[n];
+    }
+    const double win_dur_s = st.win_total_ms * 1e-3;
+    r.mean_firing_rate_hz = win_dur_s > 0.0 ? static_cast<double>(win_total) / (static_cast<double>(kN) * win_dur_s) : 0.0;
     // Pair synchrony: coincident bins over the geometric mean of the active bins, pooled.
     double coinc = 0.0, norm = 0.0;
     for (const auto& pr : kSyncPairs) {
-        const uint64_t a = st.tick_bins[pr[0]], b = st.tick_bins[pr[1]];
+        const uint64_t a = mask[pr[0]], b = mask[pr[1]];
         coinc += static_cast<double>(popcount64(a & b));
         norm += std::sqrt(static_cast<double>(popcount64(a)) * static_cast<double>(popcount64(b)));
     }
@@ -396,23 +433,23 @@ CuratorStepResult makeResult(CuratorState& st, double dur_ms, double tick_err) n
     r.dominant_modulator = best < 0 ? Neuromodulator::None : static_cast<Neuromodulator>(best + 1);
 
     // Striatal vote (paired D1 Go vs paired D2 NoGo).
-    const uint32_t d1 = st.tick_spikes[4] + st.tick_spikes[5], d2 = st.tick_spikes[6] + st.tick_spikes[7];
+    const uint32_t d1 = win[4] + win[5], d2 = win[6] + win[7];
     r.protocol_vote = d1 > d2 + 1u ? ProtocolVote::Escalate : (d2 > d1 + 1u ? ProtocolVote::Stabilize : ProtocolVote::Neutral);
     // Tactical selection (L5 columns): Defense or silence -> Hold.
-    const uint32_t c_skill = st.tick_spikes[10], c_red = st.tick_spikes[11], c_def = st.tick_spikes[12];
+    const uint32_t c_skill = win[10], c_red = win[11], c_def = win[12];
     r.robot_tactic = RobotTactic::Hold;
     if (c_skill > c_red && c_skill > c_def) r.robot_tactic = RobotTactic::SkillShot;
     if (c_red > c_skill && c_red > c_def) r.robot_tactic = RobotTactic::RedPriority;
-    const double esc = static_cast<double>(st.tick_spikes[13] + st.tick_spikes[14]);
+    const double esc = static_cast<double>(win[13] + win[14]);
     r.stage_pressure_bias = clampValue((esc - static_cast<double>(d2)) / (esc + static_cast<double>(d2) + 2.0), -1.0, 1.0);
     // Phasic salience: both LC_Salience cells burst together.
-    const double lc_rate = static_cast<double>(st.tick_spikes[20] + st.tick_spikes[21]) * 0.5 / dur_s;
-    const uint64_t la = st.tick_bins[20], lb = st.tick_bins[21];
+    const double lc_rate = win_dur_s > 0.0 ? static_cast<double>(win[20] + win[21]) * 0.5 / win_dur_s : 0.0;
+    const uint64_t la = mask[20], lb = mask[21];
     const double lsync = (popcount64(la) > 0u && popcount64(lb) > 0u)
                              ? static_cast<double>(popcount64(la & lb)) /
                                    std::sqrt(static_cast<double>(popcount64(la)) * static_cast<double>(popcount64(lb)))
                              : 0.0;
-    r.trigger_slowmo_salience = lc_rate >= 8.0 && st.tick_spikes[20] >= 2u && st.tick_spikes[21] >= 2u && lsync >= 0.3;
+    r.trigger_slowmo_salience = lc_rate >= 8.0 && win[20] >= 2u && win[21] >= 2u && lsync >= 0.3;
     return r;
 }
 
@@ -467,6 +504,40 @@ void writeCuratorBlock(const CuratorState& st, std::vector<uint8_t>& out) {
     w.f64s(st.total0.data(), 4);
     w.f64(st.worst_err);
     writeResult(w, st.last);
+    // "CRW1" tail (still .bion v15: the block is opaque to the codec, schema hash unchanged).
+    w.u32(kCuratorWinMagic);
+    w.f64s(st.flag_hold_ms.data(), detail::kFlagHoldSlots);
+    w.u32(st.win_head);
+    w.f64(st.win_bin_elapsed_ms);
+    w.f64(st.win_total_ms);
+    for (const auto& bins : st.win_bin_spikes) w.u8s(bins.data(), detail::kReadoutBins);
+}
+
+// The optional "CRW1" tail. Absent (block ends right after the result): a v1.5.0 image, whose
+// flag holds and readout window stay zero-initialized. Present: every field is range-checked.
+bool readCuratorWindow(CuratorState& st, detail::SnapReader& rd) {
+    if (rd.atEnd()) return true;
+    uint32_t magic = 0, head = 0;
+    double elapsed = 0.0, total = 0.0;
+    std::array<double, detail::kFlagHoldSlots> hold{};
+    // The head bin may exceed 5 ms by less than one fast step (it advances before the next step).
+    const double max_elapsed = detail::kReadoutBin_ms + st.engine.dtFast();
+    if (!rd.u32(magic) || magic != kCuratorWinMagic || !rd.f64sIn(hold.data(), hold.size(), 0.0, kCuratorFlagHold_ms) ||
+        !rd.u32(head) || head >= detail::kReadoutBins || !rd.f64(elapsed) || !(elapsed >= 0.0 && elapsed <= max_elapsed) ||
+        !rd.f64(total) || !(total >= 0.0 && total <= kCuratorTick_ms)) {
+        return false;
+    }
+    std::array<std::array<uint8_t, detail::kReadoutBins>, kN> bins{};
+    for (auto& b : bins) {
+        if (!rd.u8s(b.data(), detail::kReadoutBins, 0xFFu)) return false;
+    }
+    if (!rd.atEnd()) return false;
+    st.flag_hold_ms = hold;
+    st.win_head = head;
+    st.win_bin_elapsed_ms = elapsed;
+    st.win_total_ms = total;
+    st.win_bin_spikes = bins;
+    return true;
 }
 
 // Reads the curator block into `st` (a freshly built preset whose engine snapshot was restored).
@@ -498,7 +569,7 @@ bool readCuratorBlock(CuratorState& st, const uint8_t* p, std::size_t n) {
     if (!rd.u8s(st.above.data(), kN, 1u) || !rd.u32s(st.kick_left.data(), kN, 0xFFFFFFFFu, false) ||
         !rd.f64sIn(st.kick_p.data(), kN, 0.0, 1.0) || !rd.u32s(st.slow_spikes.data(), kN, 0xFFFFFFFFu, false) ||
         !rd.f64(st.da_mM) || !rd.f64(st.ht_mM) || !rd.f64(st.ne_level) || !rd.f64s(st.total0.data(), 4) ||
-        !rd.f64(st.worst_err) || !readResult(rd, st.last) || !rd.atEnd()) {
+        !rd.f64(st.worst_err) || !readResult(rd, st.last) || !readCuratorWindow(st, rd)) {
         return false;
     }
     if (st.da_mM < 0.0 || st.ht_mM < 0.0 || last_slow != st.engine.slowStepCount()) return false;
@@ -666,6 +737,11 @@ double BioCuratorBrain::pCreb(uint32_t n) const noexcept {
     return n < kN ? st_->engine.cold()[st_->cells[n].soma].transcription_signal : 0.0;
 }
 uint32_t BioCuratorBrain::lastTickSpikes(uint32_t n) const noexcept { return n < kN ? st_->tick_spikes[n] : 0u; }
+uint32_t BioCuratorBrain::windowSpikes(uint32_t n) const noexcept { return n < kN ? windowCount(*st_, n) : 0u; }
+double BioCuratorBrain::readoutWindowMs() const noexcept { return st_->win_total_ms; }
+double BioCuratorBrain::flagHoldMs(uint32_t bit) const noexcept {
+    return bit < detail::kFlagHoldSlots ? st_->flag_hold_ms[bit] : 0.0;
+}
 double BioCuratorBrain::worstConservationError() const noexcept { return st_->worst_err; }
 double BioCuratorBrain::conservationErrorNow() const noexcept { return conservationError(*st_); }
 double BioCuratorBrain::effectiveWeight(uint32_t s) const noexcept {
@@ -683,23 +759,28 @@ CuratorStepResult BioCuratorBrain::stepSync(double bio_duration_ms, const Curato
     BioEngine& e = st.engine;
     if (std::isfinite(dt_fast_ms) && dt_fast_ms > 0.0 && dt_fast_ms != e.dtFast()) e.setDtFast(dt_fast_ms);
     const double dur = (std::isfinite(bio_duration_ms) && bio_duration_ms > 0.0) ? bio_duration_ms : 0.0;
+    // A one-shot flag (re)arms its 200 ms biological hold; applyInput() reads the holds.
+    for (std::size_t b = 0; b < detail::kFlagHoldSlots; ++b) {
+        if ((static_cast<uint32_t>(in.flags) & (1u << b)) != 0u) st.flag_hold_ms[b] = kCuratorFlagHold_ms;
+    }
     applyInput(st, in);
 
     const double dt = e.dtFast();
     const uint64_t steps = static_cast<uint64_t>(std::llround(dur / dt));
-    const double bin_ms = (std::max)(kBinMin_ms, dur / static_cast<double>(kBins));
-    for (uint32_t n = 0; n < kN; ++n) {
-        st.tick_spikes[n] = 0u;
-        st.tick_bins[n] = 0u;
-    }
+    for (uint32_t n = 0; n < kN; ++n) st.tick_spikes[n] = 0u;
     PlasticitySoA& P = e.plasticity();
     const SegmentHotSoA& H = e.hot();
     double tick_err = 0.0;
     const uint32_t kick_steps = static_cast<uint32_t>((std::max)(1LL, std::llround(kKick_ms / dt)));
     for (uint64_t k = 0; k < steps; ++k) {
+        // Readout window: a full head bin hands over to the oldest one (cleared) before the step.
+        if (st.win_bin_elapsed_ms >= detail::kReadoutBin_ms - 1e-9) {
+            st.win_head = (st.win_head + 1u) % detail::kReadoutBins;
+            for (auto& bins : st.win_bin_spikes) bins[st.win_head] = 0u;
+            st.win_bin_elapsed_ms = (std::max)(0.0, st.win_bin_elapsed_ms - detail::kReadoutBin_ms);
+        }
         driveStep(st, kick_steps);
         e.stepFast();
-        const int bin = (std::min)(kBins - 1, static_cast<int>(static_cast<double>(k + 1) * dt / bin_ms));
         for (uint32_t n = 0; n < kN; ++n) {
             const double v = H.V_m[st.cells[n].soma];
             if (st.above[n] != 0u) {
@@ -711,17 +792,22 @@ CuratorStepResult BioCuratorBrain::stepSync(double bio_duration_ms, const Curato
                 ++st.tick_spikes[n];
                 ++st.slow_spikes[n];
                 ++P.spike_window[n];
-                st.tick_bins[n] |= uint64_t{1} << bin;
+                uint8_t& bin = st.win_bin_spikes[n][st.win_head];
+                if (bin < 0xFFu) ++bin;
             }
         }
+        st.win_bin_elapsed_ms += dt;
+        st.win_total_ms = (std::min)(kCuratorTick_ms, st.win_total_ms + dt);
         if (e.slowStepCount() != st.last_slow_step) {
             st.last_slow_step = e.slowStepCount();
             onSlowStep(st, static_cast<double>(e.slowRatio()) * dt);
             tick_err = (std::max)(tick_err, conservationError(st));
         }
     }
+    // The holds expire after 200 ms of biological time (one nominal call, eight 25 ms calls).
+    for (double& h : st.flag_hold_ms) h = (std::max)(0.0, h - dur);
     tick_err = (std::max)(tick_err, conservationError(st));
-    st.last = makeResult(st, dur, tick_err);
+    st.last = makeResult(st, tick_err);
     ++st.ticks;
     return st.last;
 }

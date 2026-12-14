@@ -37,6 +37,13 @@ inline constexpr uint32_t kCuratorMaxSynapses = 384;
 inline constexpr double kCuratorTick_ms = 200.0;
 inline constexpr double kCuratorDtFast_ms = 0.05;
 inline constexpr uint64_t kCuratorDefaultSeed = 0xC0A7E5EEDull;
+// Scale-invariant readout: a rolling window of the latest 200 ms of biological time (40 bins of
+// 5 ms), whatever bio_duration_ms one stepSync() call advances (200 / 100 / 50 / 25 ms tiers).
+inline constexpr uint32_t kCuratorReadoutBins = 40;
+inline constexpr double kCuratorReadoutBin_ms = 5.0;
+// One-shot CuratorInput::flags stay active for this much biological time (one nominal tick).
+inline constexpr double kCuratorFlagHold_ms = kCuratorTick_ms;
+inline constexpr uint32_t kCuratorFlagBits = 4;
 
 enum class CuratorModule : uint8_t { Flow = 0, Striatum = 1, Tactical = 2, Neuromod = 3 };
 
@@ -45,7 +52,9 @@ enum class ProtocolVote : uint8_t { Neutral = 0, Escalate = 1, Stabilize = 2 };
 enum class RobotTactic : uint8_t { Hold = 0, SkillShot = 1, RedPriority = 2 };
 enum class LoadStatus : uint8_t { LoadedV15 = 0, MigratedV14 = 1, RecoveredFromBackup = 2, ResetToDefault = 3 };
 
-// CuratorInput::flags bits.
+// CuratorInput::flags bits. A set bit (re)arms a hold of kCuratorFlagHold_ms of biological time,
+// so the phasic burst / pause it drives lasts 200 ms whether it is seen by one 200 ms stepSync()
+// or by eight 25 ms ones (bit b of the flag byte is hold slot b: REWARD 0 .. LIFE_LOST 3).
 enum CuratorFlag : uint8_t {
     CURATOR_FLAG_REWARD = 0x01,        // phasic reward (VTA burst)
     CURATOR_FLAG_PUNISH = 0x02,        // negative outcome (VTA pause)
@@ -65,9 +74,11 @@ struct CuratorInput {
     uint8_t flags = 0;                 // CuratorFlag bits
 };
 
+// Readout of one stepSync(). total_spikes counts the somatic spikes of that call only; every other
+// spike-based field is read from the rolling 200 ms window (scale-invariant across the tiers).
 struct CuratorStepResult {
     uint32_t total_spikes = 0;
-    double mean_firing_rate_hz = 0.0;
+    double mean_firing_rate_hz = 0.0;  // over the rolling window (0 before any biological time ran)
     double synchrony_index = 0.0;      // 0 .. 1, coincidence over the paired pools
     double max_conservation_err = 0.0; // worst relative Na/K/Ca/Cl amount error since reset
     Neuromodulator dominant_modulator = Neuromodulator::None;
@@ -102,7 +113,9 @@ public:
     // Rebuilds the canonical preset (topology, weights, rest state) with a fresh engine.
     void reset(uint64_t seed);
 
-    // Advances bio_duration_ms of biological time. Allocation-free after the first tick.
+    // Advances bio_duration_ms of biological time. Allocation-free after the first tick. The
+    // flag holds and the 200 ms readout window carry over between calls, so 8 x 25 ms with the
+    // flags on the first call only reproduce 1 x 200 ms exactly (same kicks, same RNG draws).
     CuratorStepResult stepSync(double bio_duration_ms, const CuratorInput& in, double dt_fast_ms = kCuratorDtFast_ms);
 
     // Synaptic tagging and capture, early-phase decay, pruning and sprouting over
@@ -136,6 +149,9 @@ public:
     bool isInhibitory(uint32_t neuron) const noexcept;
     double pCreb(uint32_t neuron) const noexcept;           // transcription signal of the soma
     uint32_t lastTickSpikes(uint32_t neuron) const noexcept; // somatic spikes of the last stepSync
+    uint32_t windowSpikes(uint32_t neuron) const noexcept;   // somatic spikes of the last 200 ms window
+    double readoutWindowMs() const noexcept;                 // biological time in the window (<= 200 ms)
+    double flagHoldMs(uint32_t bit) const noexcept;          // remaining hold of flag bit 0 .. 3
     double worstConservationError() const noexcept;        // relative, since reset / load
     double conservationErrorNow() const noexcept;
     // Synapse-wise effective weight w_eff = clamp(w_late + dw_early, w_min, w_max) of a live slot.
