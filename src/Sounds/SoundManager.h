@@ -3,6 +3,7 @@
 #include "Common/NonCopyable.hpp"
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -134,7 +135,7 @@ class SoundManager final : private NonCopyable
         std::unique_ptr<ALCcontext, AlContextDeleter> m_context;
         ALuint m_monoSoundBuffer { 0 };
 
-        enum class SfxId : size_t
+        enum class SfxId : std::uint8_t
         {
             Launch = 0,
             Countdown,

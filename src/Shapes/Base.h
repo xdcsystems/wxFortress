@@ -20,11 +20,11 @@ namespace Shapes
         public:
             virtual ~Base() = default;
 
-            virtual inline glm::vec2 position() const { return m_position; }
-            virtual inline glm::vec2 size() const { return m_size; }
-            virtual inline glm::vec2 velocity() const { return m_velocity; }
+            virtual glm::vec2 position() const { return m_position; }
+            virtual glm::vec2 size() const { return m_size; }
+            virtual glm::vec2 velocity() const { return m_velocity; }
             virtual glm::vec2 center() const;
-            virtual inline Physics::Aabb bounds() const { return { m_position.x, m_position.y, m_size.x, m_size.y }; }
+            virtual Physics::Aabb bounds() const { return { m_position.x, m_position.y, m_size.x, m_size.y }; }
 
             virtual void load( const texture2DPtr &sprite );
             virtual void moveTo( float x, float y );

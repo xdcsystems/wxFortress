@@ -53,7 +53,7 @@ namespace InputPolicy
     inline constexpr int kMinLockExtentPx = 16;
 
     // The handle is locked only during active, operator-controlled play of a visible, focused host.
-    inline constexpr bool isLockEligible( const LockContext& ctx ) noexcept
+    constexpr bool isLockEligible( const LockContext& ctx ) noexcept
     {
         return !ctx.isTestingBuild &&
             ctx.isInitialized &&
@@ -70,7 +70,7 @@ namespace InputPolicy
     // Armed-on-enter: when the cursor is outside the chamber (e.g. on the LAUNCH button of the
     // control panel), the lock waits until the cursor re-enters, so the clip never drags the
     // handle (and the paddle) to the chamber edge on the first RUN frame.
-    inline constexpr LockDecision shouldLockMouse(
+    constexpr LockDecision shouldLockMouse(
         const LockContext& ctx, bool cursorInsideClient, bool alreadyLocked ) noexcept
     {
         if ( !isLockEligible( ctx ) )
@@ -81,7 +81,7 @@ namespace InputPolicy
     }
 
     // Focus loss / deactivation pauses only active operator play (never robot mode or teardown).
-    inline constexpr bool shouldAutoPauseOnDeactivation(
+    constexpr bool shouldAutoPauseOnDeactivation(
         GamePhase phase, bool isRunning, bool isBeingDeleted, bool isRobotMode ) noexcept
     {
         return isRunning && !isBeingDeleted && phase == GamePhase::Run && !isRobotMode;
@@ -89,7 +89,7 @@ namespace InputPolicy
 
     // Classic LMB: launch a new round, release Mag-Lock, or resume from stasis. An accidental
     // click during active play (no Mag-Lock) never pauses the game.
-    inline constexpr LeftClickAction resolveLeftClickAction(
+    constexpr LeftClickAction resolveLeftClickAction(
         GamePhase phase, bool cursorInsideClient, bool hasMagLockedBalls ) noexcept
     {
         if ( !cursorInsideClient )

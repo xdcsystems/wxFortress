@@ -15,7 +15,7 @@
 
 namespace CuratorVoice
 {
-    enum class Id : std::size_t
+    enum class Id : std::uint8_t
     {
         RobotOn = 0,
         RobotOff,
@@ -76,23 +76,23 @@ namespace CuratorVoice
         { "curator_stage_recalibrate.ogg", Priority::Critical, 0.0, true, 6.5, 0u },
     } };
 
-    inline constexpr std::size_t indexOf( Id id ) noexcept
+    constexpr std::size_t indexOf( Id id ) noexcept
     {
         return static_cast<std::size_t>( id );
     }
 
-    inline constexpr bool isValid( Id id ) noexcept
+    constexpr bool isValid( Id id ) noexcept
     {
         return indexOf( id ) < kCount;
     }
 
     // Out-of-range ids map to the first entry; callers check isValid() first.
-    inline constexpr const ClipSpec& specFor( Id id ) noexcept
+    constexpr const ClipSpec& specFor( Id id ) noexcept
     {
         return kClipSpecs[ isValid( id ) ? indexOf( id ) : 0u ];
     }
 
-    inline constexpr bool isRobotToggle( Id id ) noexcept
+    constexpr bool isRobotToggle( Id id ) noexcept
     {
         return id == Id::RobotOn || id == Id::RobotOff;
     }

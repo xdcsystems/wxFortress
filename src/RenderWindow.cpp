@@ -1445,6 +1445,9 @@ void RenderWindow::onKeyPressed( wxKeyEvent &event )
                 case WXK_ESCAPE:
                     m_parent->Close();
                 break;
+
+                default:
+                break;
             }
         }
         break;

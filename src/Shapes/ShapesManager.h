@@ -18,10 +18,10 @@
 
 // Forward declarations
 class SpriteRenderer;
-class ParticleGenerator;
 
 namespace Shapes
 {
+    class ParticleGenerator;
     class Ball;
     class Board;
     class Bricks;

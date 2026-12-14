@@ -165,7 +165,7 @@ class RenderWindow final : public wxGLCanvas
         // An idle sleep happened since the last simulation step: that frame's duration is not
         // evidence of a blocking present and must not hold external pacing.
         bool m_sleptSinceLastStep { false };
-        std::chrono::steady_clock::time_point m_lastLaunchTime {};
+        std::chrono::steady_clock::time_point m_lastLaunchTime;
         unsigned char m_countDown { 0 };
         unsigned short m_currentLevel { 1 };
 

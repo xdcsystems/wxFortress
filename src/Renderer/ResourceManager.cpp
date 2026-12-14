@@ -126,7 +126,7 @@ shaderPtr ResourceManager::LoadShader( const std::string& vShaderName, const std
     auto shader = std::make_shared<Shader>();
     if ( vertexCode.empty() || fragmentCode.empty() || ( !gShaderName.empty() && geometryCode.empty() ) )
     {
-        wxLogMessage( "ERROR::SHADER: Empty shader source for \"%s\" / \"%s\"", vShaderName.c_str(), fShaderName.c_str() );
+        wxLogMessage( "ERROR::SHADER: Empty shader source for \"%s\" / \"%s\"", wxString( vShaderName ), wxString( fShaderName ) );
         return shader;
     }
 
@@ -145,8 +145,10 @@ texture2DPtr ResourceManager::LoadTexture( const std::string& name )
     // create texture object
     const auto bytes = Tools::Instance().loadResourceBytes( name );
     wxMemoryInputStream memStream( bytes.data(), bytes.size() );
+    wxImage image;
+    image.LoadFile( memStream, wxBITMAP_TYPE_PNG );
     auto texture = std::make_shared<Texture2D>();
-    texture->generate( { memStream, wxBITMAP_TYPE_PNG } );
+    texture->generate( image );
 
     return texture;
 }

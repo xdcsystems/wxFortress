@@ -122,5 +122,5 @@ SpacesInCStyleCastParentheses: false
 SpacesInParentheses: true
 SpacesInSquareBrackets: false
 TabWidth: 2
-UseCRLF: true
+UseCRLF: false
 UseTab: Never

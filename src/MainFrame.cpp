@@ -75,8 +75,8 @@ void MainFrame::init()
     m_controlPanel->SetMinSize( wxSize( 208, -1 ) );
 
     auto *hSizer = new wxBoxSizer( wxHORIZONTAL );
-    hSizer->Add( m_renderSurface, 1, wxEXPAND | wxALL );
-    hSizer->Add( m_controlPanel, 0, wxEXPAND | wxALL );
+    hSizer->Add( m_renderSurface, wxSizerFlags( 1 ).Expand().Border( wxALL, 0 ) );
+    hSizer->Add( m_controlPanel, wxSizerFlags( 0 ).Expand().Border( wxALL, 0 ) );
 
     hSizer->SetMinSize( size );
     hSizer->SetSizeHints( this );

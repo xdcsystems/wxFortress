@@ -307,8 +307,10 @@ void TextRenderer::print( const std::string& text, const glm::vec2& pos, const g
         m_vertices.emplace_back( vertexDownLeft );
 
         const unsigned char character = static_cast<unsigned char>( text[ i ] );
-        const float uvX = ( character % 16 ) / 16.f;
-        const float uvY = ( character / 16 ) / fontRows;
+        const int glyphColumn = character % 16;
+        const int glyphRow = character / 16;
+        const float uvX = glyphColumn / 16.f;
+        const float uvY = glyphRow / fontRows;
 
         glm::vec2 uvUpLeft    { uvX, uvY };
         glm::vec2 uvUpRight   { uvX + 1.f / 16.f, uvY };
