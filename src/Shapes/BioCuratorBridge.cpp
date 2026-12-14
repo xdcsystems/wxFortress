@@ -153,6 +153,8 @@ namespace BioCurator
                 int level() const noexcept { return m_level; }
                 double bioMs() const noexcept { return kBioLevelsMs[ m_level ]; }
                 unsigned int trips() const noexcept { return m_trips; }
+                // False before the first completed tick and again after a Cooldown.
+                bool hasCostHistory() const noexcept { return m_hasEma; }
 
                 // CPU accounting of a completed tick.
                 void onTickCompleted( double wallMs ) noexcept
@@ -380,17 +382,29 @@ namespace BioCurator
             obsStruggleRelief.store( 0.0f, std::memory_order_release );
         }
 
+        // Wall time of this active tick for the speed-control pacing (relief decay, streak erosion,
+        // speed EMA), independent of the watchdog's biological duration: kTickPeriodMs when simulated,
+        // on the first tick and right after a Cooldown; otherwise the measured wall time since the
+        // previous active tick (the worker's drain interval), clamped to [kMinYieldMs, 2 x kTickPeriodMs].
+        double activeTickWallMs( bool simulated, double liveElapsedMs ) const noexcept
+        {
+            if ( simulated || !watchdog.hasCostHistory() || !std::isfinite( liveElapsedMs ) )
+                return kTickPeriodMs;
+            return std::clamp( liveElapsedMs, kMinYieldMs, 2.0 * kTickPeriodMs );
+        }
+
         void resetLevelGenome() noexcept
         {
             emaGenome = LevelGenome {};
             emaInitialized = false;
         }
 
-        // Transcription / activity of one M3 Tactical neuron: pCreb * 2.5 + last-tick spikes * 0.08.
+        // Transcription / activity of one M3 Tactical neuron: pCreb * 2.5 + spikes * 0.08, the spikes
+        // of the rolling 200 ms biological window (the same evidence in every watchdog tier).
         double tacticalActivity( uint32_t neuron ) const noexcept
         {
             const double creb = ( std::max )( 0.0, finiteOrZero( brain->pCreb( neuron ) ) );
-            const double spikes = static_cast<double>( brain->lastTickSpikes( neuron ) );
+            const double spikes = static_cast<double>( brain->windowSpikes( neuron ) );
             return creb * 2.5 + spikes * 0.08;
         }
 
@@ -507,10 +521,11 @@ namespace BioCurator
             updateObservation();
         }
 
-        bool drain( InputSnapshot& out ) noexcept
+        // elapsedMs: wall time since the previous drain (0 on the first one).
+        bool drain( InputSnapshot& out, double& elapsedMs ) noexcept
         {
             const Clock::time_point now = Clock::now();
-            const double elapsedMs = drainedOnce
+            elapsedMs = drainedOnce
                 ? std::chrono::duration<double, std::milli>( now - lastDrainAt ).count()
                 : 0.0;
             lastDrainAt = now;
@@ -525,8 +540,9 @@ namespace BioCurator
 
         // One Curator tick. simulated: use simulatedWallMs instead of the measured wall time and
         // count the cooldown down with it (deterministic tests). fresh: a new snapshot arrived
-        // (active play); without one the relief latch is held (pause / countdown).
-        CuratorAdvice tick( const InputSnapshot& in, double simulatedWallMs, bool simulated, bool fresh )
+        // (active play); without one the relief latch is held (pause / countdown). liveElapsedMs:
+        // the live worker's wall time since its previous tick (speed-control pacing).
+        CuratorAdvice tick( const InputSnapshot& in, double simulatedWallMs, bool simulated, bool fresh, double liveElapsedMs )
         {
             if ( !brain || watchdog.tier() == WatchdogTier::Disabled )
                 return publishInactive();
@@ -544,10 +560,16 @@ namespace BioCurator
                     return publishInactive();
             }
 
-            // Relief latch first, so a life lost during NEWROUND is seen by the next launch.
+            // Relief latch first, so a life lost during NEWROUND is seen by the next launch. The decay
+            // and the streak erosion run on wall time, and only during active play (fresh input).
+            const double wallMs = activeTickWallMs( simulated, liveElapsedMs );
             struggleRelief = latchStruggleRelief( struggleRelief, in.flags );
             if ( fresh )
-                struggleRelief = decayStruggleRelief( struggleRelief, watchdog.bioMs() );
+            {
+                struggleRelief = decayStruggleRelief( struggleRelief, wallMs );
+                if ( isPositiveStreak( in ) )
+                    struggleRelief = erodeStreakRelief( struggleRelief, wallMs );
+            }
             obsStruggleRelief.store( struggleRelief, std::memory_order_release );
 
             // Domain check before the step: a non-finite observation never reaches the brain.
@@ -594,7 +616,7 @@ namespace BioCurator
                 static_cast<float>( res.da_level ),
                 static_cast<float>( res.ecb_level ),
                 struggleRelief );
-            smoothedSpeedScale = smoothBallSpeedScale( smoothedSpeedScale, rawTarget, bioMs );
+            smoothedSpeedScale = smoothBallSpeedScale( smoothedSpeedScale, rawTarget, wallMs );
             a.ballSpeedScale = smoothedSpeedScale;
             a.levelGenome = updateLevelGenome( res );
             adviceBuf.publish( a );
@@ -687,8 +709,9 @@ namespace BioCurator
                 else if ( watchdog.tier() != WatchdogTier::Disabled && now >= next )
                 {
                     InputSnapshot in {};
-                    const bool fresh = drain( in );
-                    tick( in, 0.0, false, fresh );
+                    double elapsedMs = 0.0;
+                    const bool fresh = drain( in, elapsedMs );
+                    tick( in, 0.0, false, fresh, elapsedMs );
                     const Clock::time_point after = Clock::now();
                     next += period;
                     if ( next < after + minYield )
@@ -909,7 +932,7 @@ namespace BioCurator
             x = m_impl->lastInput;
         }
         x.flags = static_cast<uint8_t>( in.flags | m_impl->pendingFlags.exchange( 0u, std::memory_order_acq_rel ) );
-        return m_impl->tick( x, simulatedWallMs, true, freshInput );
+        return m_impl->tick( x, simulatedWallMs, true, freshInput, 0.0 );
     }
 
     float BioCuratorBridge::struggleReliefForTest() const noexcept
@@ -926,7 +949,8 @@ namespace BioCurator
     {
         if ( !m_impl || m_impl->running.load( std::memory_order_acquire ) )
             return false;
-        return m_impl->drain( out );
+        double elapsedMs = 0.0;
+        return m_impl->drain( out, elapsedMs );
     }
 
     void BioCuratorBridge::injectConservationFaultForTest( double relativeError ) noexcept

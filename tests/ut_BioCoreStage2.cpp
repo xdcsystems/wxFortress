@@ -15,6 +15,7 @@
 #include <cstring>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <malloc.h>
@@ -876,7 +877,359 @@ TEST(Stage2, Determinism_BitExactAcrossRuns) {
 }
 
 // =============================================================================================
-// 8. Tick benchmark
+// 8. Scale invariance: 8 x 25 ms (watchdog floor) reproduce 1 x 200 ms (nominal) exactly
+// =============================================================================================
+namespace {
+
+// The 200 ms window and the flag holds: a 25 ms sub-tick carries the flags on its first call only.
+CuratorInput scaleScenario(int t) {
+    CuratorInput in;
+    in.brick_break_rate = 6.0;
+    in.record_gap_norm = 0.3;
+    in.stage_index = 2;
+    switch (t % 6) {
+    case 0:   // reward burst on a skill shot
+        in.skill_shot_impulse = 1.0;
+        in.resonance_norm = 0.5;
+        in.flags = CURATOR_FLAG_REWARD;
+        break;
+    case 1:   // breach: life lost, punishment
+        in.breach_impulse = 1.0;
+        in.dry_bounce_pressure = 0.6;
+        in.flags = static_cast<uint8_t>(CURATOR_FLAG_LIFE_LOST | CURATOR_FLAG_PUNISH);
+        break;
+    case 2:   // hot x8 streak
+        in.resonance_norm = 1.0;
+        in.skill_shot_impulse = 0.8;
+        in.brick_break_rate = 12.0;
+        break;
+    case 3:   // neutral
+        break;
+    case 4:   // stage cleared (+ reward)
+        in.resonance_norm = 0.7;
+        in.flags = static_cast<uint8_t>(CURATOR_FLAG_STAGE_CLEARED | CURATOR_FLAG_REWARD);
+        break;
+    default:   // calm
+        in.resonance_norm = 0.3;
+        in.skill_shot_impulse = 0.5;
+        break;
+    }
+    return in;
+}
+
+// Nominal vs scaled tier: every readout bit-exact except the two call-size diagnostics. total_spikes
+// counts one call. max_conservation_err is a running worst sampled after every slow step and at the end
+// of every call; the preset leaves the fast-step counter at 10, so the slow steps (every 500 fast steps)
+// fall inside the scaled calls and the scaled brain samples a superset of the same states. On i686 one
+// of those extra samples differs by 1 ulp. The per-state error itself is compared bit-exactly by the
+// caller (conservationErrorNow at each 200 ms boundary); expectSameResult() stays strict for the
+// determinism and .bion round-trip checks.
+void expectSameReadout(const CuratorStepResult& nominal, const CuratorStepResult& scaled) {
+    CuratorStepResult x = nominal;
+    x.total_spikes = scaled.total_spikes;
+    x.max_conservation_err = scaled.max_conservation_err;
+    expectSameResult(x, scaled);
+    EXPECT_GE(scaled.max_conservation_err, nominal.max_conservation_err);
+    EXPECT_LE(scaled.max_conservation_err, 1e-9);
+}
+
+std::array<uint32_t, kCuratorNeurons> windowOf(const BioCuratorBrain& b) {
+    std::array<uint32_t, kCuratorNeurons> w{};
+    for (uint32_t n = 0; n < kCuratorNeurons; ++n) w[n] = b.windowSpikes(n);
+    return w;
+}
+
+constexpr std::size_t kWinTailBytes = 4u + 8u * kCuratorFlagBits + 4u + 8u + 8u + kCuratorNeurons * kCuratorReadoutBins;
+
+// `ticks` nominal 200 ms calls against `sub` calls of 200 / sub ms each (flags on the first call only,
+// as the bridge drains them): the same kicks, RNG draws, spikes, window, holds and readouts.
+void expectTierEquivalence(int sub, int ticks) {
+    SCOPED_TRACE(sub);
+    const double sub_ms = kCuratorTick_ms / sub;
+    BioCuratorBrain nominal, scaled;
+    std::size_t allocs = 0;
+    for (int t = 0; t < ticks; ++t) {
+        SCOPED_TRACE(t);
+        const CuratorInput in = scaleScenario(t);
+        const CuratorStepResult rn = nominal.stepSync(kCuratorTick_ms, in);
+        CuratorStepResult rs{};
+        uint32_t scaled_spikes = 0;
+        for (int k = 0; k < sub; ++k) {
+            CuratorInput part = in;
+            if (k > 0) part.flags = 0u;   // the bridge drains one-shot flags exactly once
+            {
+                AllocWindow w;
+                rs = scaled.stepSync(sub_ms, part);
+                if (t > 0) allocs += w.count();
+            }
+            scaled_spikes += rs.total_spikes;
+            // Holds: a flag of this tick stays armed for exactly 200 ms of biological time.
+            for (uint32_t bit = 0; bit < kCuratorFlagBits; ++bit) {
+                const double want = (in.flags & (1u << bit)) != 0u ? kCuratorTick_ms - sub_ms * (k + 1) : 0.0;
+                EXPECT_DOUBLE_EQ(scaled.flagHoldMs(bit), want) << "sub " << k << " bit " << bit;
+            }
+            EXPECT_LE(rs.max_conservation_err, 1e-9);
+        }
+        for (uint32_t bit = 0; bit < kCuratorFlagBits; ++bit) EXPECT_EQ(nominal.flagHoldMs(bit), 0.0);
+        EXPECT_DOUBLE_EQ(nominal.readoutWindowMs(), kCuratorTick_ms);
+        EXPECT_DOUBLE_EQ(scaled.readoutWindowMs(), kCuratorTick_ms);
+        // The 40 x 5 ms window holds exactly the latest 200 ms in both brains: at the nominal tier
+        // it equals the tick itself, and the scaled calls reproduce the same spikes bin for bin.
+        EXPECT_EQ(windowOf(nominal), windowOf(scaled));
+        for (uint32_t n = 0; n < kCuratorNeurons; ++n) EXPECT_EQ(nominal.windowSpikes(n), nominal.lastTickSpikes(n));
+        EXPECT_EQ(rn.total_spikes, scaled_spikes);
+        // The same state at the 200 ms boundary: the conservation error of that state is bit-exact.
+        const double en = nominal.conservationErrorNow(), es = scaled.conservationErrorNow();
+        EXPECT_EQ(std::memcmp(&en, &es, sizeof(double)), 0) << en << " vs " << es;
+        expectSameReadout(rn, rs);
+        EXPECT_LE(rn.max_conservation_err, 1e-9);
+    }
+    EXPECT_EQ(allocs, 0u) << "heap allocations in " << sub_ms << " ms stepSync";
+    EXPECT_EQ(nominal.engine().rngState(), scaled.engine().rngState());
+    EXPECT_EQ(nominal.engine().fastStepCounter(), scaled.engine().fastStepCounter());
+    EXPECT_EQ(scaled.tickCount(), static_cast<uint64_t>(sub) * nominal.tickCount());
+}
+
+} // namespace
+
+TEST(Stage2, ScaleInvariance_25msVs200ms) {
+    constexpr int kSub = 8;
+    constexpr double kSubMs = kCuratorTick_ms / kSub;
+    static_assert(kCuratorReadoutBins * kCuratorReadoutBin_ms == kCuratorTick_ms, "the window spans one nominal tick");
+
+    // 1. Bit-exact equivalence over reward, breach, streak, neutral and stage-clear ticks, at every
+    //    scaled tier (8 x 25 ms over two scenario cycles, 4 x 50 ms and 2 x 100 ms over one).
+    expectTierEquivalence(kSub, 12);
+    expectTierEquivalence(4, 6);
+    expectTierEquivalence(2, 6);
+
+    // 2. The 25 ms tier is alive: votes, modulator dominance and phasic salience are all reachable.
+    BioCuratorBrain b(0xD1CEull);
+    uint32_t votes = 0, ticks = 0, dominant = 0, salience = 0, reward_dominant = 0;
+    double worst = 0.0;
+    for (int t = 0; t < 30; ++t) {
+        const CuratorInput in = scaleScenario(t);
+        for (int k = 0; k < kSub; ++k) {
+            CuratorInput sub = in;
+            if (k > 0) sub.flags = 0u;
+            const CuratorStepResult r = b.stepSync(kSubMs, sub);
+            ++ticks;
+            votes += r.protocol_vote != ProtocolVote::Neutral ? 1u : 0u;
+            dominant += r.dominant_modulator != Neuromodulator::None ? 1u : 0u;
+            salience += r.trigger_slowmo_salience ? 1u : 0u;
+            if ((in.flags & CURATOR_FLAG_REWARD) != 0u && r.dominant_modulator == Neuromodulator::Dopamine) ++reward_dominant;
+            worst = (std::max)(worst, b.conservationErrorNow());
+        }
+    }
+    std::printf("[stage2] 25 ms tier, %u ticks: protocol_vote active %u, dominant modulator %u (DA on reward ticks %u), "
+                "slow-mo salience %u, worst conservation %.3e\n", ticks, votes, dominant, reward_dominant, salience, worst);
+    EXPECT_GE(votes, ticks / 5u) << "protocol_vote stuck at Neutral at 25 ms";
+    EXPECT_GT(dominant, 0u);
+    EXPECT_GT(reward_dominant, 0u) << "no dopamine dominance during the reward hold";
+    EXPECT_GT(salience, 0u) << "trigger_slowmo_salience unreachable at 25 ms";
+    EXPECT_LE(worst, 1e-9);
+    EXPECT_LE(b.worstConservationError(), 1e-9);
+
+    // 3. .bion v15 round trip mid-window (head bin part-filled, flags still held): bit-exact.
+    BioCuratorBrain a(0x2525ull);
+    for (int t = 0; t < 3; ++t) a.stepSync(kCuratorTick_ms, scaleScenario(t));
+    a.stepSync(kSubMs, scaleScenario(0));                 // re-arms REWARD
+    a.stepSync(kSubMs + 2.5, scaleScenario(3));           // mid-bin
+    ASSERT_GT(a.flagHoldMs(0), 0.0);
+    ASSERT_LT(a.flagHoldMs(0), kCuratorTick_ms);
+    std::vector<uint8_t> img = imageOf(a);
+    BioCuratorBrain c(1);
+    LoadStatus st = LoadStatus::ResetToDefault;
+    ASSERT_TRUE(c.decodeImage(img.data(), img.size(), st));
+    EXPECT_EQ(st, LoadStatus::LoadedV15);
+    EXPECT_EQ(imageOf(c), img);
+    EXPECT_EQ(windowOf(c), windowOf(a));
+    EXPECT_EQ(c.readoutWindowMs(), a.readoutWindowMs());
+    for (uint32_t bit = 0; bit < kCuratorFlagBits; ++bit) EXPECT_EQ(c.flagHoldMs(bit), a.flagHoldMs(bit));
+    for (int t = 0; t < 10; ++t) {
+        SCOPED_TRACE(t);
+        const CuratorInput in = scaleScenario(t);
+        expectSameResult(a.stepSync(kSubMs, in), c.stepSync(kSubMs, in));
+    }
+    EXPECT_EQ(imageOf(a), imageOf(c)) << "v15 continuation after 25 ms ticks is not bit-exact";
+
+    // 4. Legacy v1.5.0 image: the curator block ends right after the result (no "CRW1" tail).
+    img = imageOf(a);
+    Bion::BionDocument doc;
+    ASSERT_EQ(Bion::decode(img.data(), img.size(), doc), Bion::Status::Ok);
+    ASSERT_GT(doc.v15_payload.size(), kWinTailBytes);
+    const std::size_t tail = doc.v15_payload.size() - kWinTailBytes;
+    ASSERT_EQ(Bion::readU32LE(doc.v15_payload.data() + tail), 0x31575243u);   // "CRW1"
+    auto reencode = [&doc](std::vector<uint8_t> payload) {
+        Bion::BionDocument d = doc;
+        d.v15_payload = std::move(payload);
+        std::vector<uint8_t> out;
+        EXPECT_EQ(Bion::encode(d, out), Bion::Status::Ok);
+        return out;
+    };
+    const std::vector<uint8_t> legacy =
+        reencode(std::vector<uint8_t>(doc.v15_payload.begin(), doc.v15_payload.begin() + static_cast<std::ptrdiff_t>(tail)));
+    BioCuratorBrain old(3);
+    ASSERT_TRUE(old.decodeImage(legacy.data(), legacy.size(), st));
+    EXPECT_EQ(st, LoadStatus::LoadedV15);
+    EXPECT_EQ(old.tickCount(), a.tickCount());
+    EXPECT_EQ(old.readoutWindowMs(), 0.0);
+    for (uint32_t n = 0; n < kCuratorNeurons; ++n) EXPECT_EQ(old.windowSpikes(n), 0u);
+    for (uint32_t bit = 0; bit < kCuratorFlagBits; ++bit) EXPECT_EQ(old.flagHoldMs(bit), 0.0);
+    const CuratorStepResult ro = old.stepSync(kSubMs, scaleScenario(2));
+    EXPECT_NEAR(old.readoutWindowMs(), kSubMs, 1e-9);
+    EXPECT_TRUE(std::isfinite(ro.mean_firing_rate_hz));
+    EXPECT_LE(ro.max_conservation_err, 1e-9);
+    EXPECT_FALSE(old.engine().hasNonFinite());
+    // The legacy state re-encodes with the tail, which round-trips bit-exactly.
+    {
+        const std::vector<uint8_t> up = imageOf(old);
+        Bion::BionDocument d;
+        ASSERT_EQ(Bion::decode(up.data(), up.size(), d), Bion::Status::Ok);
+        ASSERT_GT(d.v15_payload.size(), kWinTailBytes);
+        EXPECT_EQ(Bion::readU32LE(d.v15_payload.data() + d.v15_payload.size() - kWinTailBytes), 0x31575243u);
+        BioCuratorBrain again(4);
+        ASSERT_TRUE(again.decodeImage(up.data(), up.size(), st));
+        EXPECT_EQ(imageOf(again), up);
+    }
+
+    // 5. A present tail is validated strictly; every reject leaves the loaded state untouched.
+    const std::vector<uint8_t> before = imageOf(c);
+    auto expectRejected = [&](std::vector<uint8_t> payload, const char* what) {
+        const std::vector<uint8_t> bad = reencode(std::move(payload));
+        EXPECT_FALSE(c.decodeImage(bad.data(), bad.size(), st)) << what;
+        EXPECT_EQ(imageOf(c), before) << what;
+    };
+    std::vector<uint8_t> p = doc.v15_payload;
+    p[tail] ^= 0x01u;
+    expectRejected(p, "bad magic");
+    p = doc.v15_payload;
+    p.resize(tail + 4u);
+    expectRejected(p, "tail cut after its magic");
+    p = doc.v15_payload;
+    p.pop_back();
+    expectRejected(p, "tail cut inside the spike bins");
+    p = doc.v15_payload;
+    p.push_back(0u);
+    expectRejected(p, "trailing byte after the tail");
+    p = doc.v15_payload;
+    Bion::writeF64LE(p.data() + tail + 4u, kCuratorTick_ms + 1.0);
+    expectRejected(p, "flag hold above 200 ms");
+    p = doc.v15_payload;
+    Bion::writeF64LE(p.data() + tail + 12u, std::nan(""));
+    expectRejected(p, "NaN flag hold");
+    p = doc.v15_payload;
+    Bion::writeU32LE(p.data() + tail + 4u + 8u * kCuratorFlagBits, kCuratorReadoutBins);
+    expectRejected(p, "window head out of range");
+    p = doc.v15_payload;
+    Bion::writeF64LE(p.data() + tail + 8u + 8u * kCuratorFlagBits, -0.5);
+    expectRejected(p, "negative head-bin time");
+    p = doc.v15_payload;
+    Bion::writeF64LE(p.data() + tail + 16u + 8u * kCuratorFlagBits, kCuratorTick_ms + 0.05);
+    expectRejected(p, "window longer than 200 ms");
+    p = doc.v15_payload;
+    Bion::writeF64LE(p.data() + tail + 8u + 8u * kCuratorFlagBits, kCuratorReadoutBin_ms + 0.1 + 1e-6);
+    expectRejected(p, "head bin longer than 5 ms + the largest dtFast");
+    p = doc.v15_payload;
+    Bion::writeF64LE(p.data() + tail + 8u + 8u * kCuratorFlagBits, 3.0);
+    Bion::writeF64LE(p.data() + tail + 16u + 8u * kCuratorFlagBits, 2.0);
+    expectRejected(p, "head bin longer than the window");
+    // A head bin one 0.1 ms step (the setDtFast ceiling) past 5 ms is a valid state.
+    p = doc.v15_payload;
+    Bion::writeF64LE(p.data() + tail + 8u + 8u * kCuratorFlagBits, kCuratorReadoutBin_ms + 0.099);
+    Bion::writeF64LE(p.data() + tail + 16u + 8u * kCuratorFlagBits, kCuratorTick_ms);
+    const std::vector<uint8_t> coarse = reencode(p);
+    EXPECT_TRUE(c.decodeImage(coarse.data(), coarse.size(), st));
+    // Unchanged payload: accepted.
+    const std::vector<uint8_t> same = reencode(doc.v15_payload);
+    EXPECT_TRUE(c.decodeImage(same.data(), same.size(), st));
+    EXPECT_EQ(imageOf(c), img);
+}
+
+TEST(Stage2, FlagHold_ExpiresMidCall_SplitsLikeShorterCalls) {
+    const auto expectSameState = [](const BioCuratorBrain& a, const BioCuratorBrain& b) {
+        EXPECT_EQ(a.engine().rngState(), b.engine().rngState());
+        EXPECT_EQ(a.engine().fastStepCounter(), b.engine().fastStepCounter());
+        EXPECT_EQ(windowOf(a), windowOf(b));
+        for (uint32_t bit = 0; bit < kCuratorFlagBits; ++bit) EXPECT_EQ(a.flagHoldMs(bit), b.flagHoldMs(bit)) << "bit " << bit;
+        const double ea = a.conservationErrorNow(), eb = b.conservationErrorNow();
+        EXPECT_EQ(std::memcmp(&ea, &eb, sizeof(double)), 0);
+    };
+    const CuratorInput reward = scaleScenario(0);   // REWARD on a skill shot
+    const CuratorInput calm = scaleScenario(3);     // no flags
+    CuratorInput lost = calm;
+    lost.flags = CURATOR_FLAG_LIFE_LOST;
+
+    // 1. Watchdog recovery 25 ms -> 200 ms: the REWARD hold armed by the 25 ms call runs out 175 ms into
+    //    the 200 ms call, which then continues without it, exactly like 25 + 175 + 25 ms.
+    {
+        SCOPED_TRACE("25 -> 200 ms recovery");
+        BioCuratorBrain a, b;
+        a.stepSync(kCuratorTick_ms, calm);
+        b.stepSync(kCuratorTick_ms, calm);
+        a.stepSync(25.0, reward);
+        b.stepSync(25.0, reward);
+        EXPECT_DOUBLE_EQ(a.flagHoldMs(0), 175.0);
+        CuratorStepResult ra{};
+        {
+            AllocWindow w;
+            ra = a.stepSync(kCuratorTick_ms, calm);
+            EXPECT_EQ(w.count(), 0u) << "heap allocation in a split call";
+        }
+        b.stepSync(175.0, calm);
+        EXPECT_EQ(b.flagHoldMs(0), 0.0);
+        const CuratorStepResult rb = b.stepSync(25.0, calm);
+        expectSameState(a, b);
+        expectSameReadout(ra, rb);
+    }
+    // 2. A call longer than the hold (300 ms) equals 200 ms with the flags + 100 ms without.
+    {
+        SCOPED_TRACE("300 ms call");
+        BioCuratorBrain a, b;
+        const CuratorInput cleared = scaleScenario(4);   // STAGE_CLEARED | REWARD
+        const CuratorStepResult ra = a.stepSync(300.0, cleared);
+        b.stepSync(kCuratorTick_ms, cleared);
+        CuratorInput rest = cleared;
+        rest.flags = 0u;
+        const CuratorStepResult rb = b.stepSync(100.0, rest);
+        expectSameState(a, b);
+        expectSameReadout(ra, rb);
+    }
+    // 3. Two holds running out at different times inside one 400 ms call: split at both expiries.
+    {
+        SCOPED_TRACE("two expiries");
+        BioCuratorBrain a, b;
+        for (BioCuratorBrain* x : {&a, &b}) {
+            x->stepSync(50.0, lost);     // LIFE_LOST: 150 ms left
+            x->stepSync(50.0, reward);   // REWARD: 150 ms left, LIFE_LOST: 100 ms left
+        }
+        EXPECT_DOUBLE_EQ(a.flagHoldMs(3), 100.0);
+        EXPECT_DOUBLE_EQ(a.flagHoldMs(0), 150.0);
+        const CuratorStepResult ra = a.stepSync(400.0, calm);
+        b.stepSync(100.0, calm);
+        b.stepSync(50.0, calm);
+        const CuratorStepResult rb = b.stepSync(250.0, calm);
+        expectSameState(a, b);
+        expectSameReadout(ra, rb);
+    }
+    // 4. A call too short for one fast step (0, NaN, 0.02 ms) never drains a hold; it only arms new ones.
+    {
+        BioCuratorBrain a;
+        a.stepSync(25.0, reward);
+        const uint64_t fast0 = a.engine().fastStepCounter();
+        for (const double ms : {0.0, std::nan(""), 0.02, -5.0}) {
+            a.stepSync(ms, calm);
+            EXPECT_DOUBLE_EQ(a.flagHoldMs(0), 175.0) << ms << " ms";
+        }
+        a.stepSync(0.0, lost);
+        EXPECT_EQ(a.flagHoldMs(3), kCuratorFlagHold_ms);
+        EXPECT_DOUBLE_EQ(a.flagHoldMs(0), 175.0);
+        EXPECT_EQ(a.engine().fastStepCounter(), fast0);
+    }
+}
+
+// =============================================================================================
+// 9. Tick benchmark
 // =============================================================================================
 TEST(Perf, Curator_24N_72S_216Syn_200msTick) {
 #ifndef NDEBUG
