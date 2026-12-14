@@ -48,7 +48,7 @@ bool App::OnInit()
         const wxString arg = argv[ i ];
         if ( arg == "--version" || arg == "-v" )
         {
-            std::cout << "wxFortress " << WXFORTRESS_VERSION_STRING << std::endl;
+            std::cout << "wxFortress " << Version::string() << std::endl;
             return false;
         }
         if ( arg == "--robot" )
@@ -81,7 +81,7 @@ bool App::OnInit()
     try
     {
         m_mainFrame = new MainFrame(); // will delete by wxApp at exit as top level window
-        const wxString windowTitle = wxString::Format( "wxFortress %s", WXFORTRESS_VERSION_STRING );
+        const wxString windowTitle = wxString::FromAscii( Version::windowTitle() );
         if ( m_mainFrame->Create( nullptr, wxID_ANY, windowTitle ) )
         {
             // Give it an icon

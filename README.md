@@ -140,6 +140,24 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_M
 cmake --build build -j
 ```
 
+### Versioning
+
+The version shown in the window title, by `wxFortress --version`, in the Windows file properties and in the
+Debian package is regenerated on **every build** (no reconfigure needed after `git pull`, a new commit or a new tag):
+
+| Source | Example |
+|---|---|
+| Release tag `v1.5.0` | `1.5.0` |
+| Prerelease tag `v1.5.0-rc.1` | `1.5.0-rc.1` (Debian `1.5.0~rc.1`) |
+| 8 commits after `v1.4.0` | `1.4.0+8 (95eecd6)` (Debian `1.4.0+git8.95eecd6`) |
+| Modified tracked files | `... (95eecd6-dirty)` / `1.5.0 (dirty)` |
+| Shallow clone without tags | `1.4.0-dev (95eecd6)` (base from the `VERSION` file) |
+| Source tarball (no `.git`) | `1.4.0` (from the `VERSION` file) |
+
+- `-DWXFORTRESS_VERSION_OVERRIDE=1.5.0` (or `v1.5.0-rc.1`) bypasses Git entirely.
+- `-DWXFORTRESS_VERSION_DIRTY_CHECK=OFF` drops the dirty marker.
+- `VERSION` always holds the latest released `MAJOR.MINOR.PATCH`: bump it in the release commit that gets tagged `vX.Y.Z`.
+
 ---
 
 ## Automated Testing
@@ -150,6 +168,7 @@ Every default build (`cmake --build <build-dir> -j`) executes the `run_tests` ta
 - **`ut_Fortress`** (9 GoogleTest/GoogleMock cases): `wxApp` lifecycle, resource archive loading (`wxFortress.dat`), `wxFrame`/`wxGLCanvas` creation, GLEW/OpenGL initialization, `SpriteRenderer`, `Brick`, and `Ball` creation. (In headless CI environments without a GL 2.0+ GPU, `run_tests` automatically filters to the non-shader integration subset.)
 
 - **`ut_BioCore`** (70 GoogleTest cases, headless: 69 functional/biophysical cases in `run_tests` plus 1 timing benchmark `Perf.*` in `run_perf`; and 2 opt-in `DISABLED_LongStability_60Min_*` soak tests): BioCore numerical core (GHK / Bernoulli / Rush-Larsen oracles, the portable SSE2 exp/expm1 used on 32-bit x86 checked to <= 2 ULP), Hines tree solvers, Scharfetter-Gummel molar ion transport (conservation and Boltzmann steady state), Crank-Nicolson convergence, the 120 Hz Bresenham pacer, synaptic release with delay, one regression test per audited defect (D01-D14), the Stage 0 scenarios G0-G5, 10 s stability of a 4-compartment neuron and a 16-neuron E/I circuit, closed-system conservation with spikes and synapses, the `.bion` v14 codec (exact round trip and every error code), all 11 cleaned cell blueprints, bit-exact determinism and an active-network benchmark (64 neurons / 224 segments / 752 synapses). The benchmark depends on the machine's speed, so it is not part of the default build: run it with `cmake --build <build-dir> --target run_perf` (regression ceiling 250 ms on 64-bit and 1000 ms on 32-bit x86 Release builds, overridable with `BIOCORE_PERF_CEILING_MS`, 0 = report only; CI runs it on both platforms). BioCore can also be built standalone without wxWidgets: `cmake -S external/BioCore -B <dir>`.
+- **Version checks** (`cmake -P tests/test_version_cmake.cmake`, also part of `run_tests`): every versioning scenario above (tags, prereleases, dirty trees, shallow clones, tarballs, overrides, invalid input, `.rc` 16-bit clamping) plus end-to-end runs of `cmake/GenerateVersion.cmake`; `ut_BallPhysics` checks the compiled-in `Version::*` values.
 
 You can also invoke tests via CTest:
 

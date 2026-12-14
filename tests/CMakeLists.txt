@@ -14,7 +14,8 @@ if( TARGET GTest::gtest_main )
         test_curator_voice.cpp
         test_robot_tactics.cpp
         test_input_policy.cpp
-        test_level_architect.cpp )
+        test_level_architect.cpp
+        test_version.cpp )
     target_compile_features( ut_BallPhysics PRIVATE cxx_std_17 )
     target_include_directories(
         ut_BallPhysics
@@ -25,7 +26,7 @@ if( TARGET GTest::gtest_main )
         "${CMAKE_SOURCE_DIR}/src/Video"
         "${CMAKE_SOURCE_DIR}/src/Sounds"
     )
-    target_link_libraries( ut_BallPhysics PRIVATE GTest::gtest_main glm::glm )
+    target_link_libraries( ut_BallPhysics PRIVATE GTest::gtest_main glm::glm wxFortress_version_lib )
     gtest_discover_tests( ut_BallPhysics DISCOVERY_MODE PRE_TEST )
 
     list( APPEND WXFORTRESS_TEST_TARGETS ut_BallPhysics )
@@ -120,7 +121,6 @@ if( TARGET GTest::gtest AND TARGET GTest::gmock )
         ${CMAKE_CURRENT_LIST_DIR}
         "${CMAKE_SOURCE_DIR}"
         "${CMAKE_SOURCE_DIR}/src"
-        "${CMAKE_BINARY_DIR}/generated"
         "${CMAKE_SOURCE_DIR}/external/glew-cmake/include"
         ${FFMPEG_INCLUDE_DIRS}
     )
@@ -136,6 +136,7 @@ if( TARGET GTest::gtest AND TARGET GTest::gmock )
         wx::gl
         OpenAL::OpenAL
         FFmpeg::FFmpeg
+        wxFortress_version_lib
     )
 
     if( WIN32 )
@@ -165,6 +166,11 @@ if( TARGET GTest::gtest AND TARGET GTest::gmock )
     endif()
 endif()
 
+# 4. Version resolution / formatting checks (cmake -P, no compiler needed).
+list( APPEND WXFORTRESS_TEST_COMMANDS
+    COMMAND ${CMAKE_COMMAND} "-DWXFORTRESS_TEST_TMP_DIR=${CMAKE_CURRENT_BINARY_DIR}/version_test"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/test_version_cmake.cmake" )
+
 # Run ALL GoogleTest suites automatically on every default build (ut_BioCore without Perf.*).
 # USES_TERMINAL gives the tests the console; the dependency on the main executable makes
 # them start only after it is built, so they do not share the CPU with its compilation.
@@ -174,7 +180,7 @@ if( WXFORTRESS_TEST_TARGETS )
         ${WXFORTRESS_TEST_COMMANDS}
         DEPENDS ${WXFORTRESS_TEST_TARGETS}
         WORKING_DIRECTORY $<TARGET_FILE_DIR:${CMAKE_PROJECT_NAME}>
-        COMMENT "Running ALL GoogleTest suites (ut_BallPhysics + ut_BioCore + ut_BioCoreCurator + ut_Fortress)"
+        COMMENT "Running ALL GoogleTest suites (ut_BallPhysics + ut_BioCore + ut_BioCoreCurator + ut_Fortress) and version checks"
         USES_TERMINAL
         VERBATIM
     )
