@@ -993,6 +993,9 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                             static_cast<long>( hit.streak ) );
                     };
 
+                    // Final-brick facts are tick-order independent: a seam / Pierce multi-hit that
+                    // destroys a RED cell together with another brick still reports the RED finish.
+                    lastKillWasReactiveRed = false;
                     for ( const std::size_t idx : ev.hitBricks )
                     {
                         if ( idx < brickList.size() )
@@ -1026,7 +1029,8 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                                 directRedDetonators.push_back( idx );
 
                             lastKillWasChainBlast = false;
-                            lastKillWasReactiveRed = ( role == BrickMechanics::BrickRole::ReactiveCell );
+                            if ( role == BrickMechanics::BrickRole::ReactiveCell )
+                                lastKillWasReactiveRed = true;
                             awardDestruction( brick );
                         }
                     }

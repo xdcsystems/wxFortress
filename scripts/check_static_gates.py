@@ -12,8 +12,8 @@ Checks:
   2. external/BioCore/ and tests/ut_BioCore*.cpp: 7-bit ASCII, line length (BioCore only), BioCore
      bans, include order, no else-if, no struct / class / union body in external/BioCore/src/*.cpp.
   3. CMake: no fast-math flags (floating-point determinism).
-  4. LF line endings and no UTF-8 BOM on the tooling configs, scripts/*.py, src/, external/BioCore/
-     and tests/ (text files tracked by Git, or untracked and not ignored). For tracked files the
+  4. LF line endings and no UTF-8 BOM on the tooling configs, resources/levels.txt, scripts/*.py,
+     src/, external/BioCore/ and tests/ (text files tracked by Git, or untracked and not ignored). For tracked files the
      line endings are read from the index, so a Windows checkout with core.autocrlf gives the
      same result as Linux CI.
   5. Public hygiene: no hardcoded local user directories or RFC1918 LAN addresses in first-party
@@ -64,7 +64,7 @@ BIOCORE_TESTS = ("tests/ut_BioCore.cpp", "tests/ut_BioCoreStage2.cpp", "tests/ut
 FAST_MATH_FILES = ("CMakeLists.txt", "external/BioCore/CMakeLists.txt")
 # Directories whose files must be LF-only and BOM-free (in addition to EOL_FILES and scripts/*.py).
 EOL_DIRS = ("src", "external/BioCore", "tests")
-EOL_FILES = (".clang-tidy", ".clang-format")
+EOL_FILES = (".clang-tidy", ".clang-format", "resources/levels.txt")
 # First-party configs, scripts and sources scanned by the public-hygiene check.
 HYGIENE_PREFIXES = (
     ".clang-tidy", ".clang-format", ".gitignore", ".gitmodules", ".github/", "scripts/", "cmake/",

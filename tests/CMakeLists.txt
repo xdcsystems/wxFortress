@@ -19,7 +19,7 @@ if( TARGET GTest::gtest_main )
         test_version.cpp )
     target_compile_features( ut_BallPhysics PRIVATE cxx_std_17 )
     # test_classic_levels.cpp reads resources/levels.txt straight from the source tree.
-    target_compile_definitions( ut_BallPhysics PRIVATE WXFORTRESS_SOURCE_DIR="${CMAKE_SOURCE_DIR}" )
+    target_compile_definitions( ut_BallPhysics PRIVATE "WXFORTRESS_SOURCE_DIR=\"${CMAKE_SOURCE_DIR}\"" )
     target_include_directories(
         ut_BallPhysics
         PRIVATE
