@@ -821,8 +821,8 @@ namespace LevelArchitect
                             {
                                 for ( std::size_t j = 0; j < g[ rr ].size() && !strands; ++j )
                                 {
-                                    const bool near = ( j + 1u >= i && j <= i + 1u ) || ( j + 1u >= m && j <= m + 1u );
-                                    strands = near && isLiveBrick( g[ rr ][ j ] ) && liveNeighbours( g, rr, j ) == 0u;
+                                    const bool adjacent = ( j + 1u >= i && j <= i + 1u ) || ( j + 1u >= m && j <= m + 1u );
+                                    strands = adjacent && isLiveBrick( g[ rr ][ j ] ) && liveNeighbours( g, rr, j ) == 0u;
                                 }
                             }
                             g[ r ][ i ] = saved;
