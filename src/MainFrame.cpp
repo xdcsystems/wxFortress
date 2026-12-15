@@ -249,7 +249,8 @@ void MainFrame::onBallLost( wxCommandEvent& )
         return;
     if ( m_controlPanel->decreaseLives() > 0 )
     {
-        m_renderSurface->loadLevel( m_controlPanel->currentLevel() );
+        // Same level, same fortress: destroyed bricks and damaged armor stay as they are.
+        m_renderSurface->retryCurrentRound();
     }
     else
     {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -79,7 +80,7 @@ namespace Shapes::Physics
         float paddleAccel { 2200.0f };    // px/s^2
         float paddleMaxSpeed { 750.0f };  // px/s
         float skillShotMinEdgeRatio { 0.45f };    // |u| >= 0.45 on paddle top
-        float skillShotMinPaddleVel { 180.0f };   // |effectivePaddleVelX| >= 180 px/s
+        float skillShotMinPaddleVel { 130.0f };   // |effectivePaddleVelX| >= 130 px/s (60 ms peak)
         float skillShotMaxSpinDeg { 12.0f };      // controlled angle bias (clamped to maxPaddleBounceDeg)
         float skillShotSpeedMultiplier { 1.12f }; // +12% burst on deliberate edge cut
         float skillShotMaxSpeed { 520.0f };       // playable speed ceiling for Skill Shot burst
@@ -945,8 +946,124 @@ namespace Shapes::Physics
         }
     } // namespace detail
 
+    // ---- Canonical speed ceiling, Bio-AI damping floor and contact-only dry-bounce anti-stall ----
+    // Canonical baseSpeed ceiling (same value as ArenaConfig::skillShotMaxSpeed and the PURPLE EM
+    // cap). Brick steps, EM surges, Skill Shot bursts and dry-bounce boosts never raise baseSpeed
+    // above it; only the LimiterOff boost (AiProtocols::kLimiterMaxSpeed) and the Bio-AI scale
+    // derive a faster flying speed, inside effectiveBallSpeed().
+    inline constexpr float kCanonicalMaxSpeed = 520.0f;
+
+    // Clamps a canonical baseSpeed to [minSpeed, kCanonicalMaxSpeed] (non-finite -> minSpeed).
+    inline float clampCanonicalBaseSpeed( float baseSpeed, float minSpeed ) noexcept
+    {
+        const float lo = ( std::isfinite( minSpeed ) && minSpeed > 0.0f ) ? ( std::min )( minSpeed, kCanonicalMaxSpeed )
+                                                                          : 0.0f;
+        if ( !std::isfinite( baseSpeed ) )
+            return lo;
+        return std::clamp( baseSpeed, lo, kCanonicalMaxSpeed );
+    }
+
+    // Downward Bio-AI damping floor: max(225 px/s, 90% of the canonical baseSpeed), so a damped
+    // ball never crawls and never loses more than 10% of the speed it earned.
+    inline constexpr float kBioDampFloorMinSpeed = 225.0f;
+    inline constexpr float kBioDampFloorBaseRatio = 0.90f;
+
+    inline float bioDampFloorSpeed( float baseSpeed ) noexcept
+    {
+        if ( !std::isfinite( baseSpeed ) || !( baseSpeed > 0.0f ) )
+            return kBioDampFloorMinSpeed;
+        return ( std::max )( kBioDampFloorMinSpeed, kBioDampFloorBaseRatio * baseSpeed );
+    }
+
+    // Dry-bounce anti-stall: consecutive paddle bounces without a brick hit. From the 3rd one on,
+    // each paddle-top contact adds a small canonical step (contact-only: the arc in flight stays
+    // Newtonian); the 5th one drops a single protocol capsule per dry streak.
+    inline constexpr unsigned int kDryBounceBoostMinStreak = 3u;
+    inline constexpr float kDryBounceBoostPx = 10.0f;
+    inline constexpr unsigned int kDryBounceCapsuleStreak = 5u;
+    inline constexpr float kDryBounceCapsuleDropHeightRatio = 0.72f; // upper-centre drop point
+
+    inline float dryBounceBoostedBaseSpeed( float baseSpeed, unsigned int dryBounces, float minSpeed ) noexcept
+    {
+        const float base = clampCanonicalBaseSpeed( baseSpeed, minSpeed );
+        if ( dryBounces < kDryBounceBoostMinStreak )
+            return base;
+        return clampCanonicalBaseSpeed( base + kDryBounceBoostPx, minSpeed );
+    }
+
+    // True once per dry streak, from the 5th dry bounce on, while a capsule slot is free.
+    inline bool shouldDropDryBounceCapsule( unsigned int dryBounces, bool droppedThisStreak, std::size_t activeCapsules,
+                                            std::size_t maxCapsules ) noexcept
+    {
+        return dryBounces >= kDryBounceCapsuleStreak && !droppedThisStreak && activeCapsules < maxCapsules;
+    }
+
+    // Stall capsule kind: Split while another orb fits, otherwise Overheat / Pierce.
+    inline bool dryBounceCapsulePrefersSplit( std::size_t activeBalls, std::size_t maxBalls ) noexcept
+    {
+        return activeBalls < maxBalls;
+    }
+
+    // ---- Skill Shot paddle velocity: recent signed peak over a short rolling window ----
+    // A crisp flick that slows right before impact still counts. Allocation-free fixed ring of the
+    // smoothed paddle velocity with each sample's dt; the window covers the last 60 ms.
+    inline constexpr float kSkillShotPeakWindowSec = 0.060f;
+
+    struct PaddleVelPeakWindow
+    {
+        static constexpr std::size_t kCapacity = 16u;
+        std::array<float, kCapacity> vel {};
+        std::array<float, kCapacity> dt {};
+        std::size_t head { 0u };  // next write slot
+        std::size_t count { 0u };
+
+        void reset() noexcept
+        {
+            head = 0u;
+            count = 0u;
+        }
+
+        void push( float velX, float dtSec ) noexcept
+        {
+            if ( !std::isfinite( velX ) || !std::isfinite( dtSec ) || !( dtSec > 0.0f ) )
+                return;
+            vel[ head ] = velX;
+            dt[ head ] = dtSec;
+            head = ( head + 1u ) % kCapacity;
+            count = ( std::min )( count + 1u, kCapacity );
+        }
+
+        // Signed velocity of largest magnitude among the samples younger than windowSec (the newest
+        // sample is age 0). 0 when empty.
+        float peak( float windowSec = kSkillShotPeakWindowSec ) const noexcept
+        {
+            const float window = ( std::isfinite( windowSec ) && windowSec > 0.0f ) ? windowSec : kSkillShotPeakWindowSec;
+            float best = 0.0f;
+            float age = 0.0f;
+            for ( std::size_t k = 0u; k < count; ++k )
+            {
+                if ( age >= window )
+                    break;
+                const std::size_t idx = ( head + kCapacity - 1u - k ) % kCapacity;
+                if ( std::fabs( vel[ idx ] ) > std::fabs( best ) )
+                    best = vel[ idx ];
+                age += dt[ idx ];
+            }
+            return best;
+        }
+    };
+
+    // Skill Shot paddle velocity: whichever of the live smoothed value and the recent peak is larger
+    // in magnitude (a stationary paddle with no recent flick stays 0).
+    inline float skillShotPaddleVelX( float smoothedVelX, float recentPeakVelX ) noexcept
+    {
+        const float s = std::isfinite( smoothedVelX ) ? smoothedVelX : 0.0f;
+        const float p = std::isfinite( recentPeakVelX ) ? recentPeakVelX : 0.0f;
+        return ( std::fabs( p ) > std::fabs( s ) ) ? p : s;
+    }
+
     // Flying speed derived forward from the canonical baseSpeed. Downward Bio-AI damping never
-    // drops below min(preBio, dampFloorSpeed) (the L1 launch speed), so Level 1 never crawls.
+    // drops below min(preBio, dampFloorSpeed) (see bioDampFloorSpeed()), so the ball never crawls.
     inline float effectiveBallSpeed(
         float baseSpeed,
         bool limiterActive,

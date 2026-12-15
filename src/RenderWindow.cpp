@@ -381,6 +381,7 @@ void RenderWindow::loadLevel( unsigned short level )
         m_roundFinishedAwaitingNext = false;
         m_highSpeedTriggeredInRound = false;
         m_highSpeedCapture.reset();
+        m_roundBreaches.onNewLevel(); // retries go through retryCurrentRound()
         if ( m_stage >= 1u && level == 1u && m_state != State::PLAY )
         {
             const std::string escMsg = m_telemetry.tryEmit(
@@ -404,6 +405,24 @@ void RenderWindow::loadLevel( unsigned short level )
     }
 }
 
+void RenderWindow::retryCurrentRound()
+{
+    if ( !m_shapesManager )
+        return;
+    m_roundBreaches.onRetry();
+    m_highSpeedCapture.reset();
+    m_newRecordInRound = false;
+    m_roundFinishedAwaitingNext = false;
+    m_highSpeedTriggeredInRound = false;
+    // No resetCuratorVoiceRound() here: a same-level retry must not re-arm ProtocolRisk.
+    if ( !m_shapesManager->resetForRetry() )
+    {
+        // Defensive: no live brick left means the round is already won, so advance instead of
+        // waiting for a launch that could never finish the level.
+        QueueEvent( new wxCommandEvent( wxEVT_ROUND_COMPLETED ) );
+    }
+}
+
 void RenderWindow::resetBallSpeed()
 {
     if ( m_shapesManager )
@@ -423,6 +442,7 @@ void RenderWindow::resetBallSpeed()
     m_newRecordInRound = false;
     m_roundFinishedAwaitingNext = false;
     m_highSpeedTriggeredInRound = false;
+    m_roundBreaches.onNewLevel();
 }
 
 void RenderWindow::resetStage()
@@ -1034,16 +1054,13 @@ void RenderWindow::onIdle( wxIdleEvent &event )
             for ( int step = 0; step < fixedSteps; ++step )
             {
                 m_shapesManager->update( kFixedCfg.fixedDtSec, fixedSteps - step );
-                bool lastKillChainBlast = false;
-                unsigned int finishResonance = 1u;
-                if ( m_shapesManager->consumeRoundFinishTelemetry( lastKillChainBlast, finishResonance ) )
+                StageDirector::HighSpeedCaptureContext finish {};
+                if ( m_shapesManager->consumeRoundFinishTelemetry( finish ) )
                 {
                     m_roundFinishedAwaitingNext = true;
-                    if ( StageDirector::shouldTriggerHighSpeedCapture(
-                             m_newRecordInRound,
-                             lastKillChainBlast,
-                             finishResonance,
-                             m_curatorAdvice.active && m_curatorAdvice.triggerSlowMoSalience ) )
+                    finish.newRecordInRound = m_newRecordInRound;
+                    finish.roundBreaches = m_roundBreaches.breaches;
+                    if ( StageDirector::shouldTriggerHighSpeedCapture( finish ) )
                     {
                         m_highSpeedCapture.trigger();
                         m_highSpeedTriggeredInRound = true;

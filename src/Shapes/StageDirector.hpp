@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -14,14 +15,15 @@ namespace StageDirector
     inline constexpr double kHighSpeedCaptureTimeScale = 0.25;
     inline constexpr unsigned int kHighSpeedMinResonance = 6u;
     inline constexpr double kTelemetryCooldownSec = 6.0;
-    inline constexpr unsigned int kSkillShotTelemetryThreshold = 2u;
+    // VECTOR CUT: CONFIRMED on the 1st clean Skill Shot of a round (TelemetryState cooldown still applies).
+    inline constexpr unsigned int kSkillShotTelemetryThreshold = 1u;
 
     inline constexpr const char* kHighSpeedCaptureBanner = "HIGH-SPEED CAPTURE";
 
     struct StageProfile
     {
         float startSpeedBonusPx { 0.0f };
-        float levelStartMaxSpeed { 360.0f };
+        float levelStartMaxSpeed { 390.0f };
         float capsuleFallScale { 1.0f };
         float magLockDurationSec { 10.0f };
     };
@@ -34,7 +36,7 @@ namespace StageDirector
 
         StageProfile p {};
         p.startSpeedBonusPx = static_cast<float>( s6 ) * 15.0f;
-        p.levelStartMaxSpeed = 360.0f + static_cast<float>( s4 ) * 20.0f;
+        p.levelStartMaxSpeed = 390.0f + static_cast<float>( s4 ) * 20.0f; // 390 .. 470 px/s
         p.capsuleFallScale = 1.0f + static_cast<float>( s4 ) * 0.12f;
         p.magLockDurationSec = ( std::max )( 6.0f, 10.0f - static_cast<float>( stageIndex0Based ) * 1.0f );
         return p;
@@ -77,6 +79,67 @@ namespace StageDirector
     {
         return shouldTriggerHighSpeedCapture( newRecordInRound, lastKillWasChainBlast, resonanceMultiplier ) ||
                ( bioSalience && resonanceMultiplier >= kBioSalienceMinResonance );
+    }
+
+    // ---- Same-level retry after a breach with lives left: the fortress is kept as it is ----
+    // Serve speed of a retry: the stage launch floor (the speed earned before the breach cools down).
+    inline float retryLaunchSpeed( float initialLaunchSpeedPx, unsigned short stageIndex0Based ) noexcept
+    {
+        const float base = ( std::isfinite( initialLaunchSpeedPx ) && initialLaunchSpeedPx > 0.0f ) ? initialLaunchSpeedPx : 0.0f;
+        return base + profileForStage( stageIndex0Based ).startSpeedBonusPx;
+    }
+
+    // A retry only resumes a level that still has a live brick; otherwise the round is already won
+    // and must advance (never a launch that can not finish the level).
+    inline bool retryCanResume( std::size_t aliveBricks ) noexcept
+    {
+        return aliveBricks > 0u;
+    }
+
+    // Lives lost on the current level: +1 per same-level retry, cleared on a new level or Game Over.
+    struct RoundBreachTracker
+    {
+        unsigned int breaches { 0u };
+
+        void onRetry() noexcept
+        {
+            if ( breaches < 0xFFFFu )
+                ++breaches;
+        }
+
+        void onNewLevel() noexcept
+        {
+            breaches = 0u;
+        }
+
+        bool isCleanSweep() const noexcept
+        {
+            return breaches == 0u;
+        }
+    };
+
+    // Round-clear context for the HIGH-SPEED CAPTURE gate (final brick destroyed).
+    inline constexpr unsigned int kHighSpeedContextMinResonance = 4u;
+
+    struct HighSpeedCaptureContext
+    {
+        bool newRecordInRound { false };
+        bool lastKillWasChainBlast { false };
+        bool lastKillWasReactiveRed { false }; // direct hit on a RED cell (even with no neighbours left)
+        unsigned int resonanceMultiplier { 1u };
+        unsigned int activeBallCount { 1u };
+        unsigned int roundBreaches { 0u };     // lives lost on this level (same-level retries)
+    };
+
+    // Climactic round clear: new record, RED finish (chain blast or direct RED hit), resonance x4+,
+    // multi-ball clear, or a clean sweep with zero breaches on this level.
+    inline bool shouldTriggerHighSpeedCapture( const HighSpeedCaptureContext& ctx ) noexcept
+    {
+        return ctx.newRecordInRound ||
+               ctx.lastKillWasChainBlast || ctx.lastKillWasReactiveRed ||
+               ctx.resonanceMultiplier >= kHighSpeedContextMinResonance ||
+               ctx.activeBallCount > 1u ||
+               ctx.roundBreaches == 0u;
     }
 
     struct HighSpeedCaptureState

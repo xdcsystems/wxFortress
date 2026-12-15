@@ -16,6 +16,8 @@
 //   4. ceiling channel    a path from the bottom row to the top row through empty, HALF, RED or
 //                         1-HP cells
 //   5. EHP budget         sum of initial HP <= maxEhpFor(level, stage)
+// Stage 1 Level 1 is synthesized with 5 rows under the tighter calibration budget (24..28 live
+// bricks by genome density, generationMaxEhp() = 32 EHP, RED <= 25%), trimmed without emptying a row.
 // Later phases only ever turn HP > 1 bricks into AQUA, so they never break earlier invariants.
 
 #include <algorithm>
@@ -113,6 +115,32 @@ namespace LevelArchitect
     inline uint32_t maxLiveFor( unsigned short level, unsigned short stage ) noexcept
     {
         return ( std::min )( kMaxLiveBricks, maxEhpFor( level, stage ) );
+    }
+
+    // Stage 1 Level 1 is the calibration level: generate() synthesizes it with 5 rows under a gentler
+    // budget (24..28 live bricks scaled by the genome density, at most 32 EHP, about 40..55 s of play)
+    // than the shared validation ceiling maxEhpFor( 1, 0 ).
+    inline constexpr uint32_t kCalibrationMinLive = kMinLiveBricks;
+    inline constexpr uint32_t kCalibrationMaxLive = 28u;
+    inline constexpr uint32_t kCalibrationMaxEhp = 32u;
+    inline constexpr uint32_t kCalibrationRedSharePercent = 25u;
+
+    inline bool isCalibrationLevel( unsigned short level, unsigned short stage ) noexcept
+    {
+        return level <= 1u && stage == 0u;
+    }
+
+    // Synthesis budgets used by generate(); validate() keeps checking maxEhpFor() / maxLiveFor().
+    inline uint32_t generationMaxEhp( unsigned short level, unsigned short stage ) noexcept
+    {
+        const uint32_t cap = maxEhpFor( level, stage );
+        return isCalibrationLevel( level, stage ) ? ( std::min )( cap, kCalibrationMaxEhp ) : cap;
+    }
+
+    inline uint32_t generationMaxLive( unsigned short level, unsigned short stage ) noexcept
+    {
+        const uint32_t cap = maxLiveFor( level, stage );
+        return isCalibrationLevel( level, stage ) ? ( std::min )( cap, kCalibrationMaxLive ) : cap;
     }
 
     namespace detail
@@ -678,8 +706,159 @@ namespace LevelArchitect
             }
         }
 
-        inline void repairRed( Grid& g )
+        // ---- Calibration level (Stage 1 Level 1) ---------------------------------------------------
+        inline bool liveAt( const Grid& g, std::size_t r, std::ptrdiff_t i ) noexcept
         {
+            return r < g.size() && i >= 0 && static_cast<std::size_t>( i ) < g[ r ].size() &&
+                   isLiveBrick( g[ r ][ static_cast<std::size_t>( i ) ] );
+        }
+
+        // Live orthogonal neighbours of cell (r, i): left / right in its row, same index above / below.
+        inline uint32_t liveNeighbours( const Grid& g, std::size_t r, std::size_t i ) noexcept
+        {
+            const auto ii = static_cast<std::ptrdiff_t>( i );
+            uint32_t n = ( liveAt( g, r, ii - 1 ) ? 1u : 0u ) + ( liveAt( g, r, ii + 1 ) ? 1u : 0u );
+            if ( r > 0u )
+                n += liveAt( g, r - 1u, ii ) ? 1u : 0u;
+            n += liveAt( g, r + 1u, ii ) ? 1u : 0u;
+            return n;
+        }
+
+        inline uint32_t rowLiveCount( const std::vector<int>& row ) noexcept
+        {
+            uint32_t n = 0u;
+            for ( const int code : row )
+                n += isLiveBrick( code ) ? 1u : 0u;
+            return n;
+        }
+
+        // An empty bottom or top row gets a centred, mirrored filler pair so the calibration fortress
+        // always spans its full height.
+        inline void seedEdgeRows( Grid& g )
+        {
+            if ( g.empty() )
+                return;
+            const std::array<std::size_t, 2> edges { 0u, g.size() - 1u };
+            for ( const std::size_t r : edges )
+            {
+                std::vector<int>& row = g[ r ];
+                if ( row.empty() || rowLiveCount( row ) > 0u )
+                    continue;
+                const std::size_t i = row.size() / 2u;
+                const std::size_t m = mirrorIndex( row, i );
+                const int code = ( ( r + edgeDistance( row, i ) ) % 2u == 0u ) ? kCodeAqua : kCodeGreen;
+                row[ i ] = code;
+                row[ m ] = code;
+            }
+        }
+
+        // Trims the calibration level to `target` live bricks (one off at most, always within
+        // [kMinLiveBricks, kCalibrationMaxLive]), one mirrored pair at a time: the densest row first, never a row's last
+        // pair, never stranding a neighbour without any live neighbour, loose cells before cluster
+        // cores. Filler (and RED above its 25% share) goes first, then armor / lanes, then spare
+        // RED / YELLOW above their minimums, then anything.
+        inline void trimCalibration( Grid& g, uint32_t target )
+        {
+            constexpr uint32_t kMinRowLive = 2u;
+            // A mirrored pair may land one brick off target: above it, unless that would pass the
+            // calibration ceiling.
+            const uint32_t lowest = ( std::max )( kMinLiveBricks, ( target >= kCalibrationMaxLive ) ? target - 1u : target );
+            const std::array<int, 4> passes { 0, 1, 2, 3 };
+            for ( const int pass : passes )
+            {
+                for ( ;; )
+                {
+                    const uint32_t live = countLive( g );
+                    if ( live <= target )
+                        return;
+                    const uint32_t red = countCode( g, kCodeRed );
+                    const uint32_t yellow = countCode( g, kCodeYellow );
+                    const bool redExcess = red * 100u > live * kCalibrationRedSharePercent;
+
+                    bool found = false;
+                    Cell best {};
+                    std::array<int, 6> bestKey {};
+                    for ( std::size_t r = 0; r < g.size(); ++r )
+                    {
+                        const uint32_t rowLive = rowLiveCount( g[ r ] );
+                        for ( std::size_t i = 0; i < g[ r ].size(); ++i )
+                        {
+                            const int code = g[ r ][ i ];
+                            if ( !isLiveBrick( code ) )
+                                continue;
+                            const std::size_t m = mirrorIndex( g[ r ], i );
+                            if ( m < i )
+                                continue; // each mirrored pair once
+                            const uint32_t k = ( m != i && isLiveBrick( g[ r ][ m ] ) ) ? 2u : 1u;
+
+                            bool eligible = false;
+                            switch ( pass )
+                            {
+                                case 0:
+                                    eligible = isFiller( code ) || ( code == kCodeRed && redExcess && red >= kMinRed + k );
+                                    break;
+                                case 1:
+                                    eligible = isFillerOrArmor( code ) || ( code == kCodeRed && redExcess && red >= kMinRed + k );
+                                    break;
+                                case 2:
+                                    eligible = isFillerOrArmor( code ) || ( code == kCodeRed && red >= kMinRed + k ) ||
+                                               ( code == kCodeYellow && yellow >= kMinYellow + k );
+                                    break;
+                                default:
+                                    eligible = true;
+                                    break;
+                            }
+                            if ( !eligible || rowLive < kMinRowLive + k || live < lowest + k )
+                                continue;
+
+                            // Would the removal strand a neighbour (no live neighbour left)?
+                            const int saved = g[ r ][ i ];
+                            const int savedM = g[ r ][ m ];
+                            g[ r ][ i ] = kCodeNone;
+                            g[ r ][ m ] = kCodeNone;
+                            bool strands = false;
+                            for ( std::size_t rr = ( r == 0u ? 0u : r - 1u ); rr <= ( std::min )( g.size() - 1u, r + 1u ); ++rr )
+                            {
+                                for ( std::size_t j = 0; j < g[ rr ].size() && !strands; ++j )
+                                {
+                                    const bool adjacent = ( j + 1u >= i && j <= i + 1u ) || ( j + 1u >= m && j <= m + 1u );
+                                    strands = adjacent && isLiveBrick( g[ rr ][ j ] ) && liveNeighbours( g, rr, j ) == 0u;
+                                }
+                            }
+                            g[ r ][ i ] = saved;
+                            g[ r ][ m ] = savedM;
+
+                            const uint32_t own = liveNeighbours( g, r, i );
+                            const std::array<int, 6> key {
+                                strands ? 1 : 0,
+                                ( own == 0u ) ? 0 : 1,
+                                -static_cast<int>( rowLive ),
+                                static_cast<int>( own ),
+                                -static_cast<int>( r ),
+                                static_cast<int>( edgeDistance( g[ r ], i ) ),
+                            };
+                            if ( !found || key < bestKey )
+                            {
+                                found = true;
+                                bestKey = key;
+                                best = { static_cast<uint32_t>( r ), static_cast<uint32_t>( i ) };
+                            }
+                        }
+                    }
+                    if ( !found )
+                        break;
+                    std::vector<int>& row = g[ best.r ];
+                    const std::size_t m = mirrorIndex( row, best.i );
+                    row[ best.i ] = kCodeNone;
+                    row[ m ] = kCodeNone;
+                }
+            }
+        }
+
+        // maxRed (kMinRed..kMaxRed) lowers the RED ceiling (the calibration level keeps RED <= 25%).
+        inline void repairRed( Grid& g, uint32_t maxRed = kMaxRed )
+        {
+            maxRed = std::clamp( maxRed, kMinRed, kMaxRed );
             const uint32_t rows = static_cast<uint32_t>( g.size() );
             const uint32_t red = countCode( g, kCodeRed );
             if ( red < kMinRed )
@@ -703,16 +882,16 @@ namespace LevelArchitect
                             return code == kCodeBlue || code == kCodePurple;
                         return code == kCodeYellow;
                     };
-                    convertCells( g, order, eligible, toRed, kMinRed - now, kMaxRed - now );
+                    convertCells( g, order, eligible, toRed, kMinRed - now, maxRed - now );
                 }
                 return;
             }
-            if ( red <= kMaxRed )
+            if ( red <= maxRed )
                 return;
             const auto order = orderedCells( g, [ & ]( const Cell& c ) {
                 return -static_cast<int>( c.r ) * 16 + static_cast<int>( edgeDistance( g[ c.r ], c.i ) );
             } );
-            convertCells( g, order, []( const Cell&, int code ) { return code == kCodeRed; }, symmetricFiller( g ), red - kMaxRed,
+            convertCells( g, order, []( const Cell&, int code ) { return code == kCodeRed; }, symmetricFiller( g ), red - maxRed,
                           red - kMinRed );
         }
 
@@ -903,6 +1082,24 @@ namespace LevelArchitect
         }
     } // namespace detail
 
+    // Calibration live-brick target: 24 (sparse genome) .. 28 (dense genome).
+    inline uint32_t calibrationLiveTarget( const BioCurator::LevelGenome& genome ) noexcept
+    {
+        const float density = detail::sanitizeAxis( genome.density );
+        const auto extra = static_cast<uint32_t>( std::lround( static_cast<double>( density ) *
+                                                               static_cast<double>( kCalibrationMaxLive - kCalibrationMinLive ) ) );
+        return ( std::min )( kCalibrationMinLive + extra, kCalibrationMaxLive );
+    }
+
+    // Calibration armor headroom: extra BLUE hit points above one per brick, 0 (no armor) .. 5.
+    inline constexpr uint32_t kCalibrationMaxArmorHp = 5u;
+
+    inline uint32_t calibrationArmorAllowance( const BioCurator::LevelGenome& genome ) noexcept
+    {
+        const float armor = detail::sanitizeAxis( genome.armorRatio );
+        return static_cast<uint32_t>( std::lround( static_cast<double>( armor ) * static_cast<double>( kCalibrationMaxArmorHp ) ) );
+    }
+
     // Pure validator checking every playability invariant (including per-level maxEhpFor).
     // Not noexcept: the channel search allocates (std::bad_alloc propagates to the caller).
     inline ValidationResult validate( const Grid& grid, unsigned short level, unsigned short stage )
@@ -979,7 +1176,10 @@ namespace LevelArchitect
         detail::SplitMix64 rng( seed ^ ( static_cast<uint64_t>( stage ) * 0x9E3779B97F4A7C15ULL ) ^
                                 ( static_cast<uint64_t>( safeLevel ) * 0xBF58476D1CE4E5B9ULL ) ^ genome.neuralSignature );
 
-        const uint32_t rows = std::clamp<uint32_t>( 5u + ( safeLevel - 1u ) + ( g.density > 0.65f ? 1u : 0u ), kMinRows, kMaxRows );
+        const bool calibration = isCalibrationLevel( safeLevelShort, stage );
+        const uint32_t rows = calibration
+            ? kMinRows
+            : std::clamp<uint32_t>( 5u + ( safeLevel - 1u ) + ( g.density > 0.65f ? 1u : 0u ), kMinRows, kMaxRows );
 
         // Silhouette: level, stage and the quantized archetype bias, so consecutive levels of one
         // stage never repeat the same layout.
@@ -990,11 +1190,26 @@ namespace LevelArchitect
 
         Grid grid = detail::synthesize( archetype, rows, g, rng );
 
-        const uint32_t maxEhp = maxEhpFor( safeLevelShort, stage );
+        uint32_t maxEhp = generationMaxEhp( safeLevelShort, stage );
+        uint32_t maxLive = generationMaxLive( safeLevelShort, stage );
         detail::repairGeometry( grid );
-        detail::repairLiveCount( grid, maxLiveFor( safeLevelShort, stage ) );
-        detail::repairRed( grid );
-        detail::repairYellow( grid, maxLiveFor( safeLevelShort, stage ) );
+        if ( calibration )
+        {
+            detail::seedEdgeRows( grid );
+            if ( detail::countLive( grid ) < kMinLiveBricks )
+                detail::repairLiveCount( grid, maxLive ); // fill a sparse raw grid up to kMinLiveBricks
+            detail::trimCalibration( grid, calibrationLiveTarget( g ) );
+            maxLive = ( std::max )( kMinLiveBricks, detail::countLive( grid ) );
+            detail::repairRed( grid, ( std::max )( kMinRed, maxLive * kCalibrationRedSharePercent / 100u ) );
+            // Armor headroom follows the genome: 0..5 extra BLUE hit points (never above 32 EHP).
+            maxEhp = ( std::min )( maxEhp, detail::countLive( grid ) + calibrationArmorAllowance( g ) );
+        }
+        else
+        {
+            detail::repairLiveCount( grid, maxLive );
+            detail::repairRed( grid );
+        }
+        detail::repairYellow( grid, maxLive );
         detail::repairPurple( grid );
         detail::repairChannel( grid, stage );
         detail::repairEhp( grid, stage, maxEhp );

@@ -45,7 +45,7 @@ namespace Shapes
 
 
             void run( bool bNewRound = false );
-            void pause() { m_state = State::PAUSED; m_smoothedPaddleVelX = 0.0f; clearPaddleKeys(); }
+            void pause() { m_state = State::PAUSED; m_smoothedPaddleVelX = 0.0f; m_paddleVelPeak.reset(); clearPaddleKeys(); }
             void stop();
 
             bool isRunning() const { return m_state == State::RUN; }
@@ -61,7 +61,9 @@ namespace Shapes
                 return Resonance::musicDuckScaleForMultiplier( m_resonance.multiplier() );
             }
             bool consumePendingImpact( bool& outMaxOrFinal ) noexcept;
-            bool consumeRoundFinishTelemetry( bool& outLastKillChainBlast, unsigned int& outResonanceMult ) noexcept;
+            // Round-clear facts for the HIGH-SPEED CAPTURE gate: chain blast / direct RED finish,
+            // resonance and active orbs (the caller adds the new record flag and the level breaches).
+            bool consumeRoundFinishTelemetry( StageDirector::HighSpeedCaptureContext& outContext ) noexcept;
 
             std::string activeProtocolHudText() const { return m_protocols.hudStatusText( hasMagLockedBalls() ); }
             bool hasMagLockedBalls() const noexcept;
@@ -93,6 +95,10 @@ namespace Shapes
             // Classic levels.txt map or a Bio-AI Level Architect fortress (see levelMode()). A retry of
             // the same (level, stage) after a lost life replays the cached fortress.
             void loadLevel( unsigned short level, unsigned short stage = 0 );
+            // Same-level retry after a lost life: keeps the surviving bricks and their HP, resets the
+            // orbs / protocols / capsules and cools the speed to the stage launch floor. Returns
+            // false when no live brick is left (the caller must not wait for a launch then).
+            bool resetForRetry();
             void resetBallSpeed();
 
             // Bio-AI Level Architect switches (read from App at construction; setters for tests).
@@ -115,6 +121,8 @@ namespace Shapes
 
             // Helper functions
             void initBallVelocity();
+            void resetRoundTransients() noexcept;
+            void dropDryBounceCapsule();
             void updatePaddleInput( float dtSec, int remainingSteps = 1 );
             Physics::Aabb updateBallPosition( const Physics::Aabb& boardBounds, bool syncPrev = false );
             void activateProtocol( AiProtocols::ProtocolKind kind );
@@ -131,6 +139,7 @@ namespace Shapes
 
             bool m_isRobot { false };
             unsigned int m_robotDryBounces { 0 };
+            bool m_dryBounceCapsuleDropped { false }; // one stall capsule per dry streak
             unsigned short m_stage { 0 };
             unsigned int m_stageIncidents { 0 };
             float m_currentBallSpeed { 0.0f };
@@ -145,11 +154,14 @@ namespace Shapes
             AiProtocols::ActiveState m_protocols {};
             std::vector<AiProtocols::ProtocolCapsule> m_capsules;
             float m_smoothedPaddleVelX { 0.0f };
+            Physics::PaddleVelPeakWindow m_paddleVelPeak {}; // 60 ms Skill Shot peak window
             float m_paddleSkillFlashSec { 0.0f };
             bool m_pendingImpact { false };
             bool m_pendingImpactMaxOrFinal { false };
             bool m_pendingHighSpeedCapture { false };
             bool m_pendingHighSpeedChainBlast { false };
+            bool m_pendingHighSpeedReactiveRed { false };
+            unsigned int m_pendingHighSpeedBallCount { 1u };
             unsigned int m_pendingHighSpeedResonance { 1u };
             bool m_plasmaPeakAnnounced { false };
             unsigned int m_roundSkillShots { 0u };
