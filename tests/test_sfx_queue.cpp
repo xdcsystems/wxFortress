@@ -1,7 +1,9 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <gtest/gtest.h>
 
@@ -186,8 +188,9 @@ TEST( SfxQueueTest, SinkMayPushDuringDrain )
     EXPECT_TRUE( q.empty() );
 }
 
-// 50,000 interleaved push / drain / clear operations against a simple reference model: FIFO order,
-// size, drop count and pitch bounds must match at every step.
+// 50,000 operations against a simple reference model: pushes (in single steps and in bursts that
+// overrun the capacity), single pops, drains and clears. FIFO order, size, both drop counters and
+// pitch bounds must match at every step; the run must saturate the queue and wrap the ring cursor.
 TEST( SfxQueueTest, DeterministicFuzzAgainstReferenceModel )
 {
     constexpr std::size_t kSteps = 50000u;
@@ -201,6 +204,12 @@ TEST( SfxQueueTest, DeterministicFuzzAgainstReferenceModel )
     std::size_t modelHead = 0u;
     std::size_t modelCount = 0u;
     std::size_t modelDropped = 0u;
+
+    std::size_t fullDrops = 0u;    // rejected because the queue was full
+    std::size_t invalidDrops = 0u; // rejected because of Kind::Count
+    std::size_t saturations = 0u;  // steps that left the queue exactly full
+    std::size_t headWraps = 0u;    // times the read cursor wrapped past the end of the storage
+    std::size_t maxCount = 0u;
     std::size_t totalDelivered = 0u;
 
     const std::array<float, 8> specials { {
@@ -210,47 +219,83 @@ TEST( SfxQueueTest, DeterministicFuzzAgainstReferenceModel )
         -1.0f, 0.0f, 0.49f, 2.01f, 1000.0f
     } };
 
+    auto randomPush = [ & ]( std::size_t step ) {
+        // Mostly valid kinds, about 1 in 20 the invalid sentinel.
+        const Kind kind = ( rng.below( 20u ) == 0u )
+            ? Kind::Count
+            : kAllKinds[ rng.below( static_cast<std::uint32_t>( kKindCount ) ) ];
+        float pitch = 0.25f + static_cast<float>( rng.below( 2000u ) ) * 0.001f; // [0.25, 2.25)
+        if ( rng.below( 10u ) == 0u )
+            pitch = specials[ rng.below( static_cast<std::uint32_t>( specials.size() ) ) ];
+
+        const bool accepted = q.push( kind, pitch );
+        const bool valid = SfxQueue::isValid( kind );
+        const bool modelAccepts = valid && modelCount < kCap;
+        EXPECT_EQ( accepted, modelAccepts ) << "step " << step;
+        if ( modelAccepts )
+        {
+            model[ ( modelHead + modelCount ) % kCap ] = Event { kind, SfxQueue::sanitizePitch( pitch ) };
+            ++modelCount;
+            return;
+        }
+        ++modelDropped;
+        if ( valid )
+            ++fullDrops;
+        else
+            ++invalidDrops;
+    };
+
+    auto checkEvent = [ & ]( const Event& ev, std::size_t offset ) {
+        const Event& want = model[ ( modelHead + offset ) % kCap ];
+        return ev.kind == want.kind && ev.pitch == want.pitch && SfxQueue::isValid( ev.kind ) &&
+               std::isfinite( ev.pitch ) && ev.pitch >= SfxQueue::kMinPitch && ev.pitch <= SfxQueue::kMaxPitch;
+    };
+
+    auto advanceHead = [ & ]( std::size_t n ) {
+        if ( n > 0u && modelHead + n >= kCap )
+            ++headWraps;
+        modelHead = ( modelHead + n ) % kCap;
+        modelCount -= n;
+    };
+
     for ( std::size_t step = 0u; step < kSteps; ++step )
     {
         const std::uint32_t op = rng.below( 100u );
-        if ( op < 70u )
+        if ( op < 55u )
         {
-            // Mostly valid kinds, sometimes the invalid sentinel.
-            const std::uint32_t k = rng.below( static_cast<std::uint32_t>( kKindCount + 1u ) );
-            const Kind kind = static_cast<Kind>( k );
-            float pitch = 0.25f + static_cast<float>( rng.below( 2000u ) ) * 0.001f; // [0.25, 2.25)
-            if ( rng.below( 10u ) == 0u )
-                pitch = specials[ rng.below( static_cast<std::uint32_t>( specials.size() ) ) ];
-
-            const bool accepted = q.push( kind, pitch );
-            const bool modelAccepts = SfxQueue::isValid( kind ) && modelCount < kCap;
-            ASSERT_EQ( accepted, modelAccepts ) << "step " << step;
-            if ( modelAccepts )
+            randomPush( step );
+        }
+        else if ( op < 60u )
+        {
+            // Burst: a chain blast worth of triggers in one tick, often past the capacity.
+            const std::uint32_t burst = 8u + rng.below( 96u );
+            for ( std::uint32_t i = 0u; i < burst; ++i )
+                randomPush( step );
+        }
+        else if ( op < 82u )
+        {
+            Event ev {};
+            const bool got = q.pop( ev );
+            ASSERT_EQ( got, modelCount > 0u ) << "step " << step;
+            if ( got )
             {
-                model[ ( modelHead + modelCount ) % kCap ] = Event { kind, SfxQueue::sanitizePitch( pitch ) };
-                ++modelCount;
-            }
-            else
-            {
-                ++modelDropped;
+                ASSERT_TRUE( checkEvent( ev, 0u ) ) << "step " << step;
+                advanceHead( 1u );
+                ++totalDelivered;
             }
         }
-        else if ( op < 97u )
+        else if ( op < 98u )
         {
             std::size_t delivered = 0u;
             bool ok = true;
             q.drain( [ & ]( const Event& ev ) {
-                const Event& want = model[ ( modelHead + delivered ) % kCap ];
-                ok = ok && delivered < modelCount && ev.kind == want.kind && ev.pitch == want.pitch;
-                ok = ok && SfxQueue::isValid( ev.kind ) && std::isfinite( ev.pitch ) &&
-                     ev.pitch >= SfxQueue::kMinPitch && ev.pitch <= SfxQueue::kMaxPitch;
+                ok = ok && delivered < modelCount && checkEvent( ev, delivered );
                 ++delivered;
             } );
             ASSERT_TRUE( ok ) << "step " << step;
             ASSERT_EQ( delivered, modelCount ) << "step " << step;
             totalDelivered += delivered;
-            modelHead = ( modelHead + modelCount ) % kCap;
-            modelCount = 0u;
+            advanceHead( delivered );
         }
         else
         {
@@ -260,10 +305,23 @@ TEST( SfxQueueTest, DeterministicFuzzAgainstReferenceModel )
             modelDropped = 0u;
         }
 
+        ASSERT_FALSE( ::testing::Test::HasFailure() ) << "step " << step;
         ASSERT_EQ( q.size(), modelCount ) << "step " << step;
+        ASSERT_EQ( q.full(), modelCount == kCap ) << "step " << step;
         ASSERT_EQ( q.droppedCount(), modelDropped ) << "step " << step;
         ASSERT_LE( q.size(), kCap );
+        maxCount = ( std::max )( maxCount, modelCount );
+        saturations += ( modelCount == kCap ) ? 1u : 0u;
     }
-    // The run exercised real traffic, overflow included.
+
+    // The run exercised real traffic: full-queue rejections (not only invalid kinds), repeated
+    // saturation and many wraps of the ring cursor.
+    EXPECT_EQ( maxCount, kCap );
+    EXPECT_GT( fullDrops, 0u );
+    EXPECT_GT( invalidDrops, 0u );
+    EXPECT_GT( saturations, 100u );
+    EXPECT_GT( headWraps, 100u );
     EXPECT_GT( totalDelivered, kSteps / 4u );
+    std::printf( "[fuzz] maxCount=%zu fullDrops=%zu invalidDrops=%zu saturations=%zu headWraps=%zu delivered=%zu\n",
+                 maxCount, fullDrops, invalidDrops, saturations, headWraps, totalDelivered );
 }

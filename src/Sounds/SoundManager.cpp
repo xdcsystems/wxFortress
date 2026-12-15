@@ -15,7 +15,7 @@
 #include <iostream>
 #include <limits>
 #include <mutex>
-#include <system_error>
+#include <exception>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -263,6 +263,10 @@ namespace
     MusicDecode::DecodeResult decodeOggImpl( const std::string& name, MusicDecode::DecodedPcm& out, const std::atomic<bool>* stopFlag )
     {
         using MusicDecode::DecodeResult;
+
+        // Stop requested before this track started: skip even the resource read.
+        if ( stopRequested( stopFlag ) )
+            return DecodeResult::Aborted;
 
         const std::vector<uint8_t> rawBytes = Tools::Instance().loadResourceBytes( "resources/sounds/" + name );
         if ( rawBytes.empty() )
@@ -573,7 +577,7 @@ void SoundManager::startMusicDecodeThread()
     {
         m_musicDecodeThread = std::thread( &SoundManager::musicDecodeWorker, this );
     }
-    catch ( const std::system_error& e )
+    catch ( const std::exception& e )
     {
         // No worker: every track is decoded on demand on the main thread, as before.
         std::cerr << "Music pre-decode thread unavailable: " << e.what() << std::endl;

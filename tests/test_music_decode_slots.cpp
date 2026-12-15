@@ -267,6 +267,59 @@ TEST( MusicDecodeSlotsTest, StopWakesAWaitingAcquireWithoutDeadlock )
     EXPECT_EQ( t.state( 0 ), SlotState::Pending );
 }
 
+// requestStop() racing with the worker's abandon() (Decoding -> Pending): in either order, acquire()
+// reports Stopped and never claims the abandoned slot for a second decode.
+TEST( MusicDecodeSlotsTest, StopThenAbandonNeverReclaimsTheSlot )
+{
+    // Stop first, then the worker gives the slot back.
+    {
+        Table t {};
+        std::size_t idx = 0u;
+        ASSERT_TRUE( t.claimNext( idx ) );
+        t.requestStop();
+        t.abandon( idx );
+        ASSERT_EQ( t.state( idx ), SlotState::Pending );
+
+        DecodedPcm pcm;
+        EXPECT_EQ( t.acquire( idx, pcm ), Acquire::Stopped );
+        EXPECT_EQ( t.decodeClaims( idx ), 1u );
+        EXPECT_EQ( t.state( idx ), SlotState::Pending );
+        EXPECT_TRUE( pcm.samples.empty() );
+        // Untouched Pending slots are not claimed after a stop either.
+        EXPECT_EQ( t.acquire( 5, pcm ), Acquire::Stopped );
+        EXPECT_EQ( t.decodeClaims( 5 ), 0u );
+    }
+
+    // A waiter blocked on the decoding slot: stop and abandon land while it waits.
+    for ( int round = 0; round < 100; ++round )
+    {
+        Table t {};
+        std::size_t idx = 0u;
+        ASSERT_TRUE( t.claimNext( idx ) );
+
+        std::atomic<bool> waiting { false };
+        Acquire result = Acquire::Ready;
+        std::thread waiter( [ & ]() {
+            DecodedPcm pcm;
+            waiting.store( true );
+            result = t.acquire( 0, pcm );
+        } );
+        while ( !waiting.load() )
+            std::this_thread::yield();
+        if ( round % 2 == 0 )
+            std::this_thread::yield();
+
+        // The decoder sees the stop flag between packets and hands the slot back.
+        t.requestStop();
+        t.abandon( 0 );
+        waiter.join();
+
+        EXPECT_EQ( result, Acquire::Stopped ) << "round " << round;
+        EXPECT_EQ( t.decodeClaims( 0 ), 1u ) << "round " << round;
+        EXPECT_EQ( t.state( 0 ), SlotState::Pending ) << "round " << round;
+    }
+}
+
 // Producer / consumer stress: a worker decodes every slot while the main thread requests tracks in
 // a deterministic scrambled order, some of them before the worker gets there. Every track ends up
 // Uploaded exactly once, nothing is decoded twice, no PCM is left in the table.

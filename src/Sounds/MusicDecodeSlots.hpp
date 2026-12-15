@@ -144,7 +144,8 @@ namespace MusicDecode
             }
 
             // Main thread: resolves a track for playback. Blocks only while another thread is
-            // decoding this very track (never double-decodes it); a stop request ends the wait.
+            // decoding this very track (never double-decodes it); once a stop is requested it
+            // returns Stopped (waking any wait) and claims nothing.
             Acquire acquire( std::size_t idx, DecodedPcm& outPcm )
             {
                 if ( idx >= N )
@@ -154,6 +155,10 @@ namespace MusicDecode
                 m_cv.wait( lock, [ this, &slot ]() {
                     return slot.state != SlotState::Decoding || m_stop.load( std::memory_order_relaxed );
                 } );
+                // Shutting down: never claim a slot a stopped worker has just abandoned (Decoding ->
+                // Pending), whatever order requestStop() and abandon() ran in.
+                if ( m_stop.load( std::memory_order_relaxed ) )
+                    return Acquire::Stopped;
                 switch ( slot.state )
                 {
                     case SlotState::Pending:
