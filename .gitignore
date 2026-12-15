@@ -11,6 +11,7 @@ _build*/
 install*/
 tmp/
 bin/
+.bin/
 lib/
 .vscode*/
 .cache*/
