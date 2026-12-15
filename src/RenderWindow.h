@@ -97,9 +97,6 @@ class RenderWindow final : public wxGLCanvas
         void onMouseLeave( wxMouseEvent& );
         void onLeftDown( wxMouseEvent& );
         void onWndInitialized( wxCommandEvent& );
-        void onScoreIncreased( wxCommandEvent& );
-        void onPaddleContact( wxCommandEvent& );
-        void onArmorHit( wxCommandEvent& );
         void onProtocolActivated( wxCommandEvent& );
         void onTelemetrySignal( wxCommandEvent& );
         void onRoundCompleted( wxCommandEvent& );
@@ -112,6 +109,8 @@ class RenderWindow final : public wxGLCanvas
         void resize( const wxSize& size );
         void switchRun();
         void setState( State next );
+        // Plays the SFX queued by this frame's ShapesManager fixed steps (called before render()).
+        void dispatchPendingSfx();
         static InputPolicy::GamePhase toInputPhase( State state ) noexcept;
         bool isCursorInsideClient() const;
         void syncMouseLock();

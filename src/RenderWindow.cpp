@@ -72,12 +72,8 @@ BEGIN_EVENT_TABLE( RenderWindow, wxGLCanvas )
     EVT_LEFT_DOWN( RenderWindow::onLeftDown )
     EVT_LEFT_DCLICK( RenderWindow::onLeftDown )
     EVT_SIZE( RenderWindow::onSize )
-    EVT_COMMAND( wxID_ANY, wxEVT_CURRENT_SCORE_INCREASED, RenderWindow::onScoreIncreased )
     EVT_COMMAND( wxID_ANY, wxEVT_ROUND_COMPLETED, RenderWindow::onRoundCompleted )
     EVT_COMMAND( wxID_ANY, wxEVT_BALL_LOST, RenderWindow::onBallLost )
-    EVT_COMMAND( wxID_ANY, wxEVT_PING, RenderWindow::onPaddleContact )
-    EVT_COMMAND( wxID_ANY, wxEVT_PONG, RenderWindow::onPaddleContact )
-    EVT_COMMAND( wxID_ANY, wxEVT_ARMOR_HIT, RenderWindow::onArmorHit )
     EVT_COMMAND( wxID_ANY, wxEVT_PROTOCOL_ACTIVATED, RenderWindow::onProtocolActivated )
     EVT_COMMAND( wxID_ANY, wxEVT_TELEMETRY_SIGNAL, RenderWindow::onTelemetrySignal )
     EVT_COMMAND( wxID_ANY, wxEVT_STAGE_FINISHED, RenderWindow::onStageFinished )
@@ -1085,6 +1081,9 @@ void RenderWindow::onIdle( wxIdleEvent &event )
             }
             m_shapesManager->setRenderAlpha( static_cast<float>( m_fixedStep.alpha ) );
         }
+        // Hit sounds of this frame's fixed steps start now, before render() blocks in DwmFlush()
+        // (a queued wx event would only be dispatched on the next frame).
+        dispatchPendingSfx();
         if ( m_useDwmPacing )
         {
             render();
@@ -1527,36 +1526,38 @@ void RenderWindow::onKillFocus( wxFocusEvent &event )
     event.Skip();
 }
 
-void RenderWindow::onScoreIncreased( wxCommandEvent &event )
+void RenderWindow::dispatchPendingSfx()
 {
-    const long streakRaw = event.GetExtraLong();
-    const unsigned int streak = streakRaw > 0 ? static_cast<unsigned int>( streakRaw ) : 1u;
-    const float pitch = Resonance::pitchForStreak( streak );
-    if ( m_soundManager )
-        m_soundManager->playDestroyBrick( pitch );
-    event.Skip();
-}
-
-void RenderWindow::onPaddleContact( wxCommandEvent &event )
-{
-    if ( !m_soundManager )
+    if ( !m_shapesManager )
         return;
-
-    const int pitchPct = event.GetInt();
-    const float pitch = ( pitchPct > 0 )
-        ? std::clamp( static_cast<float>( pitchPct ) / 100.0f, 0.5f, 2.0f )
-        : 1.0f;
-
-    if ( event.GetEventType() == wxEVT_PING )
-        m_soundManager->playPing( pitch );
-    else if ( event.GetEventType() == wxEVT_PONG )
-        m_soundManager->playPong( pitch );
-}
-
-void RenderWindow::onArmorHit( wxCommandEvent& )
-{
-    if ( m_soundManager )
-        m_soundManager->playArmorHit( 1.25f );
+    if ( !m_soundManager )
+    {
+        m_shapesManager->clearPendingSfx();
+        return;
+    }
+    SoundManager& sound = *m_soundManager;
+    m_shapesManager->drainPendingSfx( [ &sound ]( const SfxQueue::Event& ev ) {
+        switch ( ev.kind )
+        {
+            case SfxQueue::Kind::DestroyBrick:
+                sound.playDestroyBrick( ev.pitch );
+            break;
+            case SfxQueue::Kind::PaddlePing:
+                sound.playPing( ev.pitch );
+            break;
+            case SfxQueue::Kind::WallPong:
+                sound.playPong( ev.pitch );
+            break;
+            case SfxQueue::Kind::ArmorHit:
+                sound.playArmorHit( ev.pitch );
+            break;
+            case SfxQueue::Kind::MagRelease:
+                sound.playMagRelease();
+            break;
+            case SfxQueue::Kind::Count:
+            break;
+        }
+    } );
 }
 
 void RenderWindow::onProtocolActivated( wxCommandEvent &event )

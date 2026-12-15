@@ -12,6 +12,8 @@ if( TARGET GTest::gtest_main )
         test_ai_protocols.cpp
         test_stage_director.cpp
         test_curator_voice.cpp
+        test_sfx_queue.cpp
+        test_music_decode_slots.cpp
         test_robot_tactics.cpp
         test_input_policy.cpp
         test_level_architect.cpp
@@ -29,7 +31,9 @@ if( TARGET GTest::gtest_main )
         "${CMAKE_SOURCE_DIR}/src/Video"
         "${CMAKE_SOURCE_DIR}/src/Sounds"
     )
-    target_link_libraries( ut_BallPhysics PRIVATE GTest::gtest_main glm::glm wxFortress_version_lib )
+    # test_music_decode_slots.cpp runs real std::thread producer / consumer scenarios.
+    find_package( Threads REQUIRED )
+    target_link_libraries( ut_BallPhysics PRIVATE GTest::gtest_main glm::glm wxFortress_version_lib Threads::Threads )
     gtest_discover_tests( ut_BallPhysics DISCOVERY_MODE PRE_TEST )
 
     list( APPEND WXFORTRESS_TEST_TARGETS ut_BallPhysics )

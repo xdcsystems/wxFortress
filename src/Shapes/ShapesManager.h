@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 #include <glm/mat4x4.hpp>
 
@@ -14,6 +15,7 @@
 #include "StageDirector.hpp"
 #include "BallPhysics.hpp"
 #include "Resonance.hpp"
+#include "Sounds/SfxQueue.hpp"
 
 
 // Forward declarations
@@ -78,6 +80,13 @@ namespace Shapes
             void notifyBreach() noexcept { m_curatorBreachImpulse = 1.0f; }
 
             void update( double deltaTimeSec, int remainingSteps = 1 );
+            // Gameplay SFX raised by update() (brick, paddle, wall, armor, Mag-Lock auto-release),
+            // handed to sink( const SfxQueue::Event& ) in FIFO order. The caller drains right after
+            // the fixed steps, before the frame is presented: no wx event round trip, no extra frame.
+            template <class Sink>
+            std::size_t drainPendingSfx( Sink&& sink ) { return m_sfxQueue.drain( std::forward<Sink>( sink ) ); }
+            void clearPendingSfx() noexcept { m_sfxQueue.clear(); }
+            std::size_t pendingSfxCount() const noexcept { return m_sfxQueue.size(); }
             void setPaddleMouseX( float mouseX );
             // Authoritative paddle box (never the visual recoil offset) and logical arena size, both in
             // bottom-up arena space: read by the chamber handle lock to pin the cursor rail.
@@ -190,6 +199,7 @@ namespace Shapes
             std::vector<Physics::BrickItem> m_physBricks;
             bool m_physBricksDirty { true };     // m_physBricks must be rebuilt from m_bricks
             std::vector<uint8_t> m_lostFlags;    // per-tick scratch, reused to avoid allocations
+            SfxQueue::Queue m_sfxQueue {};       // fixed-capacity, allocation-free SFX trigger FIFO
 
             wxEvtHandler* m_eventHandler { nullptr };
 

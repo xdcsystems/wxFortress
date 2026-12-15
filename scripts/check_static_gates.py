@@ -12,7 +12,8 @@ Checks:
   2. external/BioCore/ and tests/ut_BioCore*.cpp: 7-bit ASCII, line length (BioCore only), BioCore
      bans, include order, no else-if, no struct / class / union body in external/BioCore/src/*.cpp.
   3. CMake: no fast-math flags (floating-point determinism).
-  4. LF line endings and no UTF-8 BOM on the tooling configs, resources/levels.txt, scripts/*.py,
+  4. LF line endings and no UTF-8 BOM on the tooling configs, resources/levels.txt,
+     resources/config/alsoft.ini (also 7-bit ASCII), scripts/*.py,
      src/, external/BioCore/ and tests/ (text files tracked by Git, or untracked and not ignored). For tracked files the
      line endings are read from the index, so a Windows checkout with core.autocrlf gives the
      same result as Linux CI.
@@ -64,7 +65,9 @@ BIOCORE_TESTS = ("tests/ut_BioCore.cpp", "tests/ut_BioCoreStage2.cpp", "tests/ut
 FAST_MATH_FILES = ("CMakeLists.txt", "external/BioCore/CMakeLists.txt")
 # Directories whose files must be LF-only and BOM-free (in addition to EOL_FILES and scripts/*.py).
 EOL_DIRS = ("src", "external/BioCore", "tests")
-EOL_FILES = (".clang-tidy", ".clang-format", "resources/levels.txt")
+EOL_FILES = (".clang-tidy", ".clang-format", "resources/levels.txt", "resources/config/alsoft.ini")
+# Shipped config files that must also be 7-bit ASCII (parsed by third-party loaders).
+ASCII_FILES = ("resources/config/alsoft.ini",)
 # First-party configs, scripts and sources scanned by the public-hygiene check.
 HYGIENE_PREFIXES = (
     ".clang-tidy", ".clang-format", ".gitignore", ".gitmodules", ".github/", "scripts/", "cmake/",
@@ -242,6 +245,16 @@ def eol_targets(tracked):
         yield name, index_eol, data
 
 
+def check_ascii(hits):
+    """4b. 7-bit ASCII on the shipped config files."""
+    for name in ASCII_FILES:
+        for p in files(name):
+            data = p.read_bytes()
+            bad = next((i for i, b in enumerate(data) if b > 127), None)
+            if bad is not None:
+                hits.append(f"{rel(p)}: non-ASCII byte at offset {bad}")
+
+
 def check_eol(hits, tracked):
     """4. LF-only line endings (index content for tracked files) and no UTF-8 BOM."""
     for name, index_eol, data in eol_targets(tracked):
@@ -325,6 +338,7 @@ def main():
     check_biocore(hits)
     check_fast_math(hits)
     check_eol(hits, tracked)
+    check_ascii(hits)
     if args.diff is not None:
         check_hygiene_diff(hits, args.diff)
     else:

@@ -3,15 +3,18 @@
 #include "Common/NonCopyable.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include <AL/al.h>
 #include <AL/alc.h>
 #include "Common/defs.h"
 #include "CuratorVoice.hpp"
+#include "MusicDecodeSlots.hpp"
 #include "MusicGain.hpp"
 
 #if defined( _DEBUG ) && SKIP_AL_CHECKS == 0
@@ -45,6 +48,10 @@ class SoundManager final : private NonCopyable
 {
     public:
         static constexpr size_t kMusicTrackCount = 5;
+        // Music decode slots in gameplay priority order: level tracks 1..5, lab help, victory.
+        static constexpr size_t kHelpMusicSlot = kMusicTrackCount;
+        static constexpr size_t kVictoryMusicSlot = kMusicTrackCount + 1;
+        static constexpr size_t kMusicSlotCount = kMusicTrackCount + 2;
         static constexpr size_t kSfxSourceCount = 64;
 
         SoundManager();
@@ -75,7 +82,8 @@ class SoundManager final : private NonCopyable
         bool isCuratorVoicePlaying() const;
         // New level / new game: re-arms per-round voice budgets (keeps cooldowns and pending).
         void resetCuratorVoiceRound() noexcept { m_voiceGate.onNewRound(); }
-        // Launch siren, countdown, level fanfare or breach jingle: voices wait or are dropped.
+        // Launch siren, countdown, level fanfare or the head of the breach jingle
+        // (CuratorVoice::kBallLostVoiceBlockSec): voices wait or are dropped.
         bool isBlockingSfxPlaying() const;
 
         // Background music (OpenAL looping + smooth ducking/mute)
@@ -97,8 +105,26 @@ class SoundManager final : private NonCopyable
         void updateMusic( double dtSec );
 
     private:
+        using MusicSlots = MusicDecode::SlotTable<kMusicSlotCount>;
+
         int loadBuffer( AudioFile<float>& soundFile, const std::string& name, ALuint* buffer );
+        // OGG -> stereo S16 44.1 kHz PCM with a private FFmpeg demuxer / decoder / resampler. Static
+        // and OpenAL-free: safe on the music pre-decode thread. A set stopFlag aborts between packets.
+        static MusicDecode::DecodeResult decodeOggToPcm(
+            const std::string& name, MusicDecode::DecodedPcm& out, const std::atomic<bool>* stopFlag = nullptr );
+        // Main thread only: alGenBuffers + alBufferData (+ alGetError check).
+        static int uploadPcmToBuffer( const MusicDecode::DecodedPcm& pcm, ALuint* buffer );
+        // Voice clips: synchronous decode + upload (init() only).
         int loadOggBuffer( const std::string& name, ALuint* buffer, double* outDurationSec = nullptr );
+        // Music: buffer of a decode slot, uploading / decoding it on demand (0 when unavailable).
+        ALuint ensureMusicBuffer( size_t slot );
+        // Idle-time upload of at most one small pre-decoded track (called from updateMusic()).
+        void uploadOneReadyMusicTrack();
+        void musicDecodeWorker();
+        void startMusicDecodeThread();
+        void stopMusicDecodeThread() noexcept;
+        // Launch siren / countdown: drop stale pending telemetry, silence a telemetry line only.
+        void quietVoiceForLaunchAudio();
         bool isSourcePlaying( ALuint source ) const;
         void startCuratorVoiceNow( CuratorVoiceId id );
         ALuint getFreeStereoSource() const;
@@ -159,6 +185,9 @@ class SoundManager final : private NonCopyable
         ALuint m_launchSource { 0 };
         // LevelComplete.wav / BallLost.wav: never stolen mid-playback, seen by isBlockingSfxPlaying().
         ALuint m_fanfareSource { 0 };
+        // BallLost.wav blocks voices only while m_ballLostBlockRemainingSec > 0 (stepped in updateMusic()).
+        bool m_fanfareIsBallLost { false };
+        double m_ballLostBlockRemainingSec { 0.0 };
 
         // Curator voice channel
         ALuint m_voiceSource { 0 };
@@ -168,10 +197,13 @@ class SoundManager final : private NonCopyable
         CuratorVoice::GateState m_voiceGate {};
 
         ALuint m_musicSource { 0 };
-        std::array<ALuint, kMusicTrackCount> m_musicBuffers {};
-        ALuint m_helpMusicBuffer { 0 };
-        ALuint m_victoryMusicBuffer { 0 };
+        std::array<ALuint, kMusicSlotCount> m_musicBuffers {}; // indexed by decode slot
         unsigned short m_currentMusicTrack { 0 };
         bool m_musicPlaying { false };
         MusicGain::MusicGainState m_musicGain {};
+
+        // Background OGG -> PCM pre-decoder: decodes only, never calls OpenAL. Joined (stop flag
+        // set first) at the very start of ~SoundManager(), before any source or buffer is deleted.
+        MusicSlots m_musicSlots {};
+        std::thread m_musicDecodeThread;
 };
