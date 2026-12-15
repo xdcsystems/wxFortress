@@ -301,3 +301,234 @@ TEST( CuratorVoiceTest, BlockedProtocolRiskNeverBurnsTheRoundBudget )
     EXPECT_FALSE( g.roundCapAllows( Id::Count, CuratorVoice::specFor( Id::ProtocolRisk ) ) );
     EXPECT_FALSE( g.roundCapAllows( static_cast<Id>( 200 ), CuratorVoice::specFor( Id::Escalation ) ) );
 }
+
+TEST( CuratorVoiceTest, CancelPendingBelowHighKeepsBreachAndCriticalOnly )
+{
+    GateState g {};
+    // Nothing pending: a no-op.
+    g.cancelPendingBelow( Priority::High );
+    EXPECT_FALSE( g.hasPending );
+
+    // Breach (High) survives the launch-audio cancel, but not a Critical-only keep.
+    ASSERT_EQ( g.request( Id::Breach, false, true ), Decision::QueuePending );
+    g.cancelPendingBelow( Priority::High );
+    ASSERT_TRUE( g.hasPending );
+    EXPECT_EQ( g.pendingId, Id::Breach );
+    EXPECT_NEAR( g.pendingTtlRemaining, 4.5, 1e-12 ); // TTL untouched
+    g.cancelPendingBelow( Priority::Critical );
+    EXPECT_FALSE( g.hasPending );
+    EXPECT_DOUBLE_EQ( g.pendingTtlRemaining, 0.0 );
+
+    // Critical stage verdicts survive both.
+    ASSERT_EQ( g.request( Id::StageRecalibrate, false, true ), Decision::QueuePending );
+    g.cancelPendingBelow( Priority::High );
+    g.cancelPendingBelow( Priority::Critical );
+    ASSERT_TRUE( g.hasPending );
+    EXPECT_EQ( g.pendingId, Id::StageRecalibrate );
+
+    // A lower-priority pending line (telemetry) is dropped.
+    GateState t {};
+    t.hasPending = true;
+    t.pendingId = Id::Escalation;
+    t.pendingTtlRemaining = 2.0;
+    t.cancelPendingBelow( Priority::High );
+    EXPECT_FALSE( t.hasPending );
+    EXPECT_DOUBLE_EQ( t.pendingTtlRemaining, 0.0 );
+
+    // The full cancel used by stopCuratorVoice() still clears everything.
+    g.cancelPending();
+    EXPECT_FALSE( g.hasPending );
+}
+
+TEST( CuratorVoiceTest, VoiceBlockHelpersAreFiniteSafe )
+{
+    EXPECT_DOUBLE_EQ( CuratorVoice::kBallLostVoiceBlockSec, 1.3 );
+
+    double block = CuratorVoice::kBallLostVoiceBlockSec;
+    CuratorVoice::stepVoiceBlockTimer( block, 0.5 );
+    EXPECT_NEAR( block, 1.2, 1e-12 ); // dt clamped to maxDtSec (0.1), like GateState::step()
+    CuratorVoice::stepVoiceBlockTimer( block, std::numeric_limits<double>::quiet_NaN() );
+    CuratorVoice::stepVoiceBlockTimer( block, std::numeric_limits<double>::infinity() );
+    CuratorVoice::stepVoiceBlockTimer( block, -1.0 );
+    CuratorVoice::stepVoiceBlockTimer( block, 0.0 );
+    EXPECT_NEAR( block, 1.2, 1e-12 );
+    for ( int i = 0; i < 20; ++i )
+        CuratorVoice::stepVoiceBlockTimer( block, 0.1 );
+    EXPECT_DOUBLE_EQ( block, 0.0 ); // never negative
+
+    double bad = std::numeric_limits<double>::quiet_NaN();
+    CuratorVoice::stepVoiceBlockTimer( bad, 0.1 );
+    EXPECT_DOUBLE_EQ( bad, 0.0 );
+    bad = std::numeric_limits<double>::infinity();
+    CuratorVoice::stepVoiceBlockTimer( bad, 0.1 );
+    EXPECT_DOUBLE_EQ( bad, 0.0 );
+
+    // LevelComplete.wav blocks for its whole length; BallLost.wav only inside its window.
+    EXPECT_TRUE( CuratorVoice::fanfareBlocksVoice( true, false, 0.0 ) );
+    EXPECT_TRUE( CuratorVoice::fanfareBlocksVoice( true, true, 0.4 ) );
+    EXPECT_FALSE( CuratorVoice::fanfareBlocksVoice( true, true, 0.0 ) );
+    EXPECT_FALSE( CuratorVoice::fanfareBlocksVoice( false, false, 0.0 ) );
+    EXPECT_FALSE( CuratorVoice::fanfareBlocksVoice( false, true, 1.0 ) );
+    EXPECT_FALSE( CuratorVoice::fanfareBlocksVoice( true, true, std::numeric_limits<double>::quiet_NaN() ) );
+
+    // Launch audio silences telemetry only.
+    EXPECT_FALSE( CuratorVoice::launchAudioStopsVoice( false, Priority::Telemetry ) );
+    EXPECT_TRUE( CuratorVoice::launchAudioStopsVoice( true, Priority::Telemetry ) );
+    EXPECT_FALSE( CuratorVoice::launchAudioStopsVoice( true, Priority::High ) );
+    EXPECT_FALSE( CuratorVoice::launchAudioStopsVoice( true, Priority::Critical ) );
+}
+
+namespace
+{
+    // Mirrors SoundManager's voice wiring on a 50 ms clock: updateMusic() (block timer, gate step,
+    // pending release) runs first in each frame, then the game reacts (launch audio, countdown).
+    struct BreachSim
+    {
+        static constexpr double kDt = 0.05;
+        static constexpr double kBallLostLen = 3.35;
+        static constexpr double kLaunchLen = 2.04;
+        static constexpr double kCountdownLen = 0.98;
+        static constexpr double kBreachLen = 1.83;
+
+        GateState gate {};
+        double now { 0.0 };
+        double fanfareEnd { -1.0 };
+        bool fanfareIsBallLost { false };
+        double ballLostBlock { 0.0 };
+        double launchEnd { -1.0 };
+        double voiceEnd { -1.0 };
+        Id voiceId { Id::Count };
+        double breachStartedAt { -1.0 };
+        bool breachCutEarly { false };
+        bool legacyCancel { false }; // pre-fix behaviour: launch audio cancels every pending line
+
+        bool fanfarePlaying() const { return now < fanfareEnd; }
+        bool launchPlaying() const { return now < launchEnd; }
+        bool voicePlaying() const { return now < voiceEnd; }
+        bool blocking() const
+        {
+            return launchPlaying() || CuratorVoice::fanfareBlocksVoice( fanfarePlaying(), fanfareIsBallLost, ballLostBlock );
+        }
+
+        void startVoice( Id id )
+        {
+            voiceId = id;
+            voiceEnd = now + ( id == Id::Breach ? kBreachLen : 2.0 );
+            if ( id == Id::Breach )
+                breachStartedAt = now;
+        }
+
+        void updateMusic()
+        {
+            CuratorVoice::stepVoiceBlockTimer( ballLostBlock, kDt );
+            gate.step( kDt );
+            Id out = Id::Count;
+            if ( gate.hasPending && gate.popReadyPending( voicePlaying(), blocking(), out ) )
+                startVoice( out );
+        }
+
+        void ballLost()
+        {
+            gate.cancelPending(); // stopCuratorVoice()
+            voiceEnd = -1.0;
+            fanfareEnd = now + kBallLostLen;
+            fanfareIsBallLost = true;
+            ballLostBlock = CuratorVoice::kBallLostVoiceBlockSec;
+            if ( gate.request( Id::Breach, voicePlaying(), blocking() ) == Decision::PlayNow )
+                startVoice( Id::Breach );
+        }
+
+        void launchAudio( double len )
+        {
+            if ( legacyCancel )
+            {
+                gate.cancelPending();
+                voiceEnd = -1.0;
+            }
+            else
+            {
+                gate.cancelPendingBelow( Priority::High );
+                if ( CuratorVoice::launchAudioStopsVoice( voicePlaying(), gate.activePriority ) )
+                    voiceEnd = -1.0;
+            }
+            if ( voiceId == Id::Breach && breachStartedAt >= 0.0 && !voicePlaying() &&
+                 now < breachStartedAt + kBreachLen )
+                breachCutEarly = true;
+            launchEnd = now + len;
+        }
+
+        // Space at spaceAt (< 0: never): siren, then three countdown beeps, each started in the
+        // first frame the previous clip is no longer playing (RenderWindow::onIdle()).
+        void run( double spaceAt, double untilSec )
+        {
+            int beeps = -1; // -1: not launched, 0: siren playing, 1..3: countdown beeps
+            ballLost();
+            while ( now < untilSec )
+            {
+                now += kDt;
+                updateMusic();
+                if ( beeps < 0 && spaceAt >= 0.0 && now >= spaceAt )
+                {
+                    launchAudio( kLaunchLen );
+                    beeps = 0;
+                }
+                else if ( beeps >= 0 && beeps < 3 && !launchPlaying() )
+                {
+                    launchAudio( kCountdownLen );
+                    ++beeps;
+                }
+            }
+        }
+    };
+} // namespace
+
+// Fast restart (Space 0.5 s after the breach): the pending Breach line survives the siren, is released
+// when the siren ends (BallLost window long closed) and is not cut by the countdown beeps.
+TEST( CuratorVoiceTest, FastRestartKeepsTheBreachLine )
+{
+    BreachSim sim {};
+    sim.run( 0.5, 8.0 );
+    ASSERT_GE( sim.breachStartedAt, 0.0 ) << "Breach line was dropped";
+    EXPECT_GT( sim.breachStartedAt, 0.5 + BreachSim::kLaunchLen - 1e-9 ); // not over the siren
+    EXPECT_LT( sim.breachStartedAt, 4.5 );                                // inside its pending TTL
+    EXPECT_FALSE( sim.breachCutEarly );
+    EXPECT_EQ( sim.voiceId, Id::Breach );
+
+    // Pre-fix wiring (full cancel on launch audio) loses it: the regression this guards against.
+    BreachSim legacy {};
+    legacy.legacyCancel = true;
+    legacy.run( 0.5, 8.0 );
+    EXPECT_LT( legacy.breachStartedAt, 0.0 );
+}
+
+// No restart: the Breach line fires as soon as the 1.3 s window closes, over the BallLost tail.
+TEST( CuratorVoiceTest, BreachFiresAfterTheBallLostWindowWithoutRestart )
+{
+    BreachSim sim {};
+    sim.run( -1.0, 5.0 );
+    ASSERT_GE( sim.breachStartedAt, 0.0 );
+    EXPECT_GE( sim.breachStartedAt, CuratorVoice::kBallLostVoiceBlockSec - 1e-9 );
+    EXPECT_LE( sim.breachStartedAt, CuratorVoice::kBallLostVoiceBlockSec + BreachSim::kDt + 1e-9 );
+    EXPECT_LT( sim.breachStartedAt, BreachSim::kBallLostLen );
+
+    // A restart after the line started does not cut it (High priority outranks the siren).
+    BreachSim late {};
+    late.run( 2.0, 8.0 );
+    ASSERT_GE( late.breachStartedAt, 0.0 );
+    EXPECT_LT( late.breachStartedAt, 1.5 );
+    EXPECT_FALSE( late.breachCutEarly );
+}
+
+TEST( CuratorVoiceTest, LevelCompleteFanfareStillBlocksForItsWholeLength )
+{
+    GateState g {};
+    // LevelComplete.wav: fanfareIsBallLost = false, no window involved.
+    const bool blockingMidFanfare = CuratorVoice::fanfareBlocksVoice( true, false, 0.0 );
+    ASSERT_TRUE( blockingMidFanfare );
+    ASSERT_EQ( g.request( Id::StageStable, false, blockingMidFanfare ), Decision::QueuePending );
+    Id out = Id::Count;
+    advance( g, 4.0 );
+    EXPECT_FALSE( g.popReadyPending( false, CuratorVoice::fanfareBlocksVoice( true, false, 0.0 ), out ) );
+    EXPECT_TRUE( g.popReadyPending( false, CuratorVoice::fanfareBlocksVoice( false, false, 0.0 ), out ) );
+    EXPECT_EQ( out, Id::StageStable );
+}

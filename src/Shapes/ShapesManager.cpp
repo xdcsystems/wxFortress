@@ -35,9 +35,6 @@
 DEFINE_LOCAL_EVENT_TYPE( wxEVT_CURRENT_SCORE_INCREASED )
 DEFINE_LOCAL_EVENT_TYPE( wxEVT_ROUND_COMPLETED )
 DEFINE_LOCAL_EVENT_TYPE( wxEVT_BALL_LOST )
-DEFINE_LOCAL_EVENT_TYPE( wxEVT_PING )
-DEFINE_LOCAL_EVENT_TYPE( wxEVT_PONG )
-DEFINE_LOCAL_EVENT_TYPE( wxEVT_ARMOR_HIT )
 DEFINE_LOCAL_EVENT_TYPE( wxEVT_PROTOCOL_ACTIVATED )
 DEFINE_LOCAL_EVENT_TYPE( wxEVT_TELEMETRY_SIGNAL )
 
@@ -45,6 +42,9 @@ using namespace Shapes;
 
 namespace
 {
+    // Mag-Lock auto-release keeps its historical cue: the soft paddle Pong at pitch 1.18.
+    constexpr float kMagAutoReleasePitch = 1.18f;
+
     // Stage 1 launch speed (canonical baseSpeed floor; stages add StageProfile::startSpeedBonusPx).
     // Snappier than the legacy 3 px / 16 ms = 187.5 px/s serve, well under kCanonicalMaxSpeed.
     constexpr float kInitialBallSpeedPxPerSec = 245.0f;
@@ -142,6 +142,7 @@ BioCurator::InputSnapshot ShapesManager::curatorSnapshot() const noexcept
 
 void ShapesManager::loadLevel( unsigned short level, unsigned short stage )
 {
+    m_sfxQueue.clear();
     m_physBricksDirty = true;
     m_stage = stage;
     resetRoundTransients();
@@ -215,6 +216,7 @@ void ShapesManager::resetRoundTransients() noexcept
 bool ShapesManager::resetForRetry()
 {
     // Same fortress: the surviving bricks keep their positions and remaining HP (no map reload).
+    m_sfxQueue.clear();
     m_physBricksDirty = true;
     m_isRoundCompleted = false;
     stop();
@@ -240,6 +242,7 @@ void ShapesManager::resetBallSpeed()
     m_curatorBreachImpulse = 0.0f;
     m_curatorSkillShotImpulse = 0.0f;
     m_curatorBrickRate = 0.0f;
+    m_sfxQueue.clear();
     // Game Over / full reset: the next fortress is generated afresh.
     m_hasCachedBioGrid = false;
 }
@@ -769,7 +772,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
         {
             const AiProtocols::StepOutcome protoStep = m_protocols.step( dtSec );
             if ( protoStep.magLockExpired && releaseMagLockedBalls() )
-                queueCommandEvent( m_eventHandler, wxEVT_PING, 118 );
+                m_sfxQueue.push( SfxQueue::Kind::PaddlePing, kMagAutoReleasePitch );
             if ( protoStep.limiterExpired )
             {
                 // Canonical baseSpeed already holds every brick / EM gain made during the burst.
@@ -822,7 +825,7 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                         if ( inst.robotHoldSec >= AiProtocols::kRobotMagHoldSec )
                         {
                             if ( releaseMagLockedBalls() )
-                                queueCommandEvent( m_eventHandler, wxEVT_PING, 118 );
+                                m_sfxQueue.push( SfxQueue::Kind::PaddlePing, kMagAutoReleasePitch );
                         }
                     }
                     continue;
@@ -986,6 +989,10 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
                             if ( hit.multiplier >= Resonance::kMaxMultiplier )
                                 hitMax = true;
                         }
+                        // Sound now (drained before this frame is presented); the score event only
+                        // feeds the HUD in MainFrame.
+                        m_sfxQueue.push( SfxQueue::Kind::DestroyBrick,
+                                         Resonance::pitchForStreak( hit.streak > 0u ? hit.streak : 1u ) );
                         queueCommandEvent(
                             m_eventHandler,
                             wxEVT_CURRENT_SCORE_INCREASED,
@@ -1109,19 +1116,13 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
             stepCuratorCounters( dtSec, curatorBricksDestroyed );
 
             if ( hitWallAny )
-            {
-                const float wallPitch = Resonance::impactPitchForSpeed( maxWallSpeed, false );
-                queueCommandEvent( m_eventHandler, wxEVT_PONG, static_cast<int>( std::lround( wallPitch * 100.0f ) ) );
-            }
+                m_sfxQueue.push( SfxQueue::Kind::WallPong, Resonance::impactPitchForSpeed( maxWallSpeed, false ) );
 
             if ( hitPaddleAny )
-            {
-                const float paddlePitch = Resonance::impactPitchForSpeed( maxPaddleSpeed, skillShotAny );
-                queueCommandEvent( m_eventHandler, wxEVT_PING, static_cast<int>( std::lround( paddlePitch * 100.0f ) ) );
-            }
+                m_sfxQueue.push( SfxQueue::Kind::PaddlePing, Resonance::impactPitchForSpeed( maxPaddleSpeed, skillShotAny ) );
 
             if ( armorHitOccurred )
-                queueCommandEvent( m_eventHandler, wxEVT_ARMOR_HIT );
+                m_sfxQueue.push( SfxQueue::Kind::ArmorHit, 1.25f );
 
             const bool justCompleted = m_bricks->empty();
             if ( justCompleted )

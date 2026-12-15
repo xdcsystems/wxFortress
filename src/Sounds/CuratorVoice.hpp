@@ -97,6 +97,42 @@ namespace CuratorVoice
         return id == Id::RobotOn || id == Id::RobotOff;
     }
 
+    // Breach jingle (BallLost.wav, 3.35 s) blocks voices only for its loud head: the Breach line then
+    // plays over the decaying tail instead of waiting for the whole jingle, so a fast restart no
+    // longer outruns it. LevelComplete.wav still blocks for its full length.
+    inline constexpr double kBallLostVoiceBlockSec = 1.3;
+
+    // Steps a voice-block countdown. Non-finite or non-positive dt is ignored, dt is clamped to
+    // maxDtSec like GateState::step() (one clock for the block and the pending TTL), and a
+    // non-finite timer is cleared.
+    inline void stepVoiceBlockTimer( double& remainingSec, double dtSec, const Config& cfg = {} ) noexcept
+    {
+        if ( !std::isfinite( remainingSec ) || remainingSec < 0.0 )
+        {
+            remainingSec = 0.0;
+            return;
+        }
+        if ( !std::isfinite( dtSec ) || dtSec <= 0.0 )
+            return;
+        const double maxDt = ( std::isfinite( cfg.maxDtSec ) && cfg.maxDtSec > 0.0 ) ? cfg.maxDtSec : 0.1;
+        remainingSec = ( std::max )( 0.0, remainingSec - ( std::min )( dtSec, maxDt ) );
+    }
+
+    // Whether the fanfare source blocks Curator voices: LevelComplete.wav for its full length,
+    // BallLost.wav only while its voice-block window is open.
+    constexpr bool fanfareBlocksVoice( bool fanfarePlaying, bool fanfareIsBallLost, double ballLostBlockRemainingSec ) noexcept
+    {
+        return fanfarePlaying && ( !fanfareIsBallLost || ballLostBlockRemainingSec > 0.0 );
+    }
+
+    // Whether the launch siren / countdown must silence the voice that is playing. Telemetry lines
+    // give way; a High (Breach) or Critical (stage verdict) line keeps playing, otherwise a Breach
+    // released right as the siren ends would be cut by the first countdown beep of the same frame.
+    constexpr bool launchAudioStopsVoice( bool voicePlaying, Priority activePriority ) noexcept
+    {
+        return voicePlaying && activePriority < Priority::High;
+    }
+
     struct GateState
     {
         double globalCooldownRemaining { 0.0 };
@@ -132,6 +168,15 @@ namespace CuratorVoice
         {
             hasPending = false;
             pendingTtlRemaining = 0.0;
+        }
+
+        // Cancels the deferred clip only when its priority is below minKeep: the launch siren and
+        // countdown use cancelPendingBelow( Priority::High ) to drop stale telemetry while keeping a
+        // Breach line or a Critical stage verdict for when the launch audio clears.
+        void cancelPendingBelow( Priority minKeep ) noexcept
+        {
+            if ( hasPending && specFor( pendingId ).priority < minKeep )
+                cancelPending();
         }
 
         // Advances all timers. Non-finite or non-positive dt is ignored; dt is clamped to maxDtSec.

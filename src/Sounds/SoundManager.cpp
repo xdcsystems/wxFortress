@@ -8,12 +8,16 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <limits>
 #include <mutex>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include <AL/al.h>
@@ -26,6 +30,7 @@ extern "C" {
 
 #include "Video/FFmpeg.h"
 
+#include "Common/ScopeExit.hpp"
 #include "Common/Tools.h"
 #include "AudioFile/AudioFile.h"
 #include "SoundManager.h"
@@ -33,6 +38,24 @@ extern "C" {
 namespace
 {
     constexpr float kCuratorVoiceGain = 0.85f;
+
+    // Decode slots in gameplay priority order (SoundManager::kHelpMusicSlot / kVictoryMusicSlot).
+    constexpr std::array<const char*, SoundManager::kMusicSlotCount> kMusicFiles { {
+        "music_level_1.ogg",
+        "music_level_2.ogg",
+        "music_level_3.ogg",
+        "music_level_4.ogg",
+        "music_level_5.ogg",
+        "music_lab_help.ogg",
+        "music_victory.ogg",
+    } };
+    static_assert( SoundManager::kHelpMusicSlot == 5u && SoundManager::kVictoryMusicSlot == 6u,
+                   "kMusicFiles order must match the decode slot indices" );
+
+    // updateMusic() uploads a pre-decoded track during play only if alBufferData stays cheap: the
+    // ~2.8 MB level tracks qualify, the lab help (6.4 MB) and victory (12.9 MB) themes are uploaded
+    // when they are first played.
+    constexpr size_t kMaxIdleUploadBytes = size_t { 4 } * 1024u * 1024u;
 
     struct MemBufferReader
     {
@@ -123,6 +146,9 @@ SoundManager::SoundManager()
 
 SoundManager::~SoundManager()
 {
+    // The pre-decoder never calls OpenAL, but it must be gone before the context is torn down.
+    stopMusicDecodeThread();
+
     // clean up our resources!
     stopMusic();
     stopCuratorVoice();
@@ -151,16 +177,6 @@ SoundManager::~SoundManager()
             alec( alDeleteBuffers( 1, &buf ) );
             buf = 0;
         }
-    }
-    if ( m_helpMusicBuffer != 0 )
-    {
-        alec( alDeleteBuffers( 1, &m_helpMusicBuffer ) );
-        m_helpMusicBuffer = 0;
-    }
-    if ( m_victoryMusicBuffer != 0 )
-    {
-        alec( alDeleteBuffers( 1, &m_victoryMusicBuffer ) );
-        m_victoryMusicBuffer = 0;
     }
 
     alec( alDeleteSources( 1, &m_monoSource ) );
@@ -233,191 +249,225 @@ int SoundManager::loadBuffer( AudioFile<float>& soundFile, const std::string& na
     return 0;
 }
 
-int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer, double* outDurationSec )
+namespace
 {
-    if ( !buffer )
-        return -1;
+    constexpr int kPcmRate = 44100;
+    constexpr int kPcmChannels = 2;
 
-    std::vector<uint8_t> rawBytes;
+    bool stopRequested( const std::atomic<bool>* stopFlag ) noexcept
+    {
+        return stopFlag && stopFlag->load( std::memory_order_relaxed );
+    }
+
+    // Whole decode with private FFmpeg contexts; may throw (resource read, std::bad_alloc).
+    MusicDecode::DecodeResult decodeOggImpl( const std::string& name, MusicDecode::DecodedPcm& out, const std::atomic<bool>* stopFlag )
+    {
+        using MusicDecode::DecodeResult;
+
+        const std::vector<uint8_t> rawBytes = Tools::Instance().loadResourceBytes( "resources/sounds/" + name );
+        if ( rawBytes.empty() )
+            return DecodeResult::Failed;
+
+        // Strict destruction order: fmtCtx -> avioCtx -> reader
+        MemBufferReader reader { rawBytes.data(), rawBytes.size(), 0 };
+        constexpr int kAvioBufSize = 16384;
+        auto* avioBuf = static_cast<uint8_t*>( av_malloc( kAvioBufSize ) );
+        if ( !avioBuf )
+            return DecodeResult::Failed;
+
+        CustomAVIOContextPtr avioCtx { avio_alloc_context( avioBuf, kAvioBufSize, 0, &reader, &readMemPacket, nullptr, &seekMemPacket ) };
+        if ( !avioCtx )
+        {
+            av_free( avioBuf );
+            return DecodeResult::Failed;
+        }
+
+        AVFormatContextPtr fmtCtx { avformat_alloc_context() };
+        if ( !fmtCtx )
+            return DecodeResult::Failed;
+
+        fmtCtx->pb = avioCtx.get();
+        fmtCtx->flags |= AVFMT_FLAG_CUSTOM_IO;
+
+        // avformat_open_input frees and nulls its AVFormatContext* argument on failure; release/reset avoids double-free.
+        AVFormatContext* rawFmt = fmtCtx.release();
+        const int openRet = avformat_open_input( &rawFmt, nullptr, nullptr, nullptr );
+        fmtCtx.reset( rawFmt );
+        if ( openRet != 0 || avformat_find_stream_info( fmtCtx.get(), nullptr ) < 0 )
+            return DecodeResult::Failed;
+
+        int audioStreamIdx = -1;
+        for ( unsigned int i = 0; i < fmtCtx->nb_streams; ++i )
+        {
+            if ( fmtCtx->streams[ i ]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO )
+            {
+                audioStreamIdx = static_cast<int>( i );
+                break;
+            }
+        }
+        if ( audioStreamIdx < 0 )
+            return DecodeResult::Failed;
+
+        const AVCodecParameters* codecpar = fmtCtx->streams[ audioStreamIdx ]->codecpar;
+        const AVCodec* decoder = avcodec_find_decoder( codecpar->codec_id );
+        if ( !decoder )
+            return DecodeResult::Failed;
+
+        AVCodecContextPtr codecCtx { avcodec_alloc_context3( decoder ) };
+        if ( !codecCtx ||
+             avcodec_parameters_to_context( codecCtx.get(), codecpar ) < 0 ||
+             avcodec_open2( codecCtx.get(), decoder, nullptr ) < 0 )
+            return DecodeResult::Failed;
+
+        const int64_t inChLayout = codecCtx->channel_layout
+            ? static_cast<int64_t>( codecCtx->channel_layout )
+            : av_get_default_channel_layout( codecCtx->channels );
+
+        SwrContextPtr swrCtx { swr_alloc_set_opts(
+            nullptr,
+            AV_CH_LAYOUT_STEREO,
+            AV_SAMPLE_FMT_S16,
+            kPcmRate,
+            inChLayout,
+            codecCtx->sample_fmt,
+            codecCtx->sample_rate,
+            0,
+            nullptr ) };
+        if ( !swrCtx || swr_init( swrCtx.get() ) < 0 )
+            return DecodeResult::Failed;
+
+        AVFramePtr frame { av_frame_alloc() };
+        AVPacketPtr pkt { av_packet_alloc() };
+        if ( !frame || !pkt )
+            return DecodeResult::Failed;
+
+        std::vector<int16_t> pcm;
+        // Pre-size from the container duration (one allocation instead of repeated growth), capped so a
+        // malformed header can never request a huge allocation.
+        if ( fmtCtx->duration != AV_NOPTS_VALUE && fmtCtx->duration > 0 &&
+             codecCtx->sample_rate > 0 && codecCtx->channels > 0 )
+        {
+            constexpr int64_t kMaxReserveSamples = 16 * 1024 * 1024;
+            const int64_t frames = av_rescale( fmtCtx->duration, kPcmRate, AV_TIME_BASE );
+            if ( frames > 0 && frames <= kMaxReserveSamples / kPcmChannels )
+                pcm.reserve( static_cast<size_t>( ( frames + kPcmRate / 10 ) * kPcmChannels ) );
+        }
+        auto drainFrames = [ & ]() {
+            while ( avcodec_receive_frame( codecCtx.get(), frame.get() ) == 0 )
+            {
+                const int outSamples = static_cast<int>( av_rescale_rnd(
+                    swr_get_delay( swrCtx.get(), codecCtx->sample_rate ) + frame->nb_samples,
+                    kPcmRate,
+                    codecCtx->sample_rate,
+                    AV_ROUND_UP ) );
+                if ( outSamples <= 0 )
+                    continue;
+
+                const size_t prevSize = pcm.size();
+                pcm.resize( prevSize + static_cast<size_t>( outSamples * kPcmChannels ) );
+                uint8_t* outPtr = reinterpret_cast<uint8_t*>( pcm.data() + prevSize );
+                const int converted = swr_convert(
+                    swrCtx.get(),
+                    &outPtr,
+                    outSamples,
+                    const_cast<const uint8_t**>( frame->extended_data ),
+                    frame->nb_samples );
+                if ( converted > 0 )
+                    pcm.resize( prevSize + static_cast<size_t>( converted * kPcmChannels ) );
+                else
+                    pcm.resize( prevSize );
+                av_frame_unref( frame.get() );
+            }
+        };
+
+        while ( av_read_frame( fmtCtx.get(), pkt.get() ) >= 0 )
+        {
+            if ( pkt->stream_index == audioStreamIdx )
+            {
+                if ( avcodec_send_packet( codecCtx.get(), pkt.get() ) >= 0 )
+                    drainFrames();
+            }
+            av_packet_unref( pkt.get() );
+            // Shutdown must not wait for a whole track (the victory theme is 73 s long).
+            if ( stopRequested( stopFlag ) )
+                return DecodeResult::Aborted;
+        }
+
+        // Flush decoder and resampler
+        avcodec_send_packet( codecCtx.get(), nullptr );
+        drainFrames();
+
+        const int remaining = static_cast<int>( swr_get_delay( swrCtx.get(), kPcmRate ) );
+        if ( remaining > 0 )
+        {
+            const size_t prevSize = pcm.size();
+            pcm.resize( prevSize + static_cast<size_t>( remaining * kPcmChannels ) );
+            uint8_t* outPtr = reinterpret_cast<uint8_t*>( pcm.data() + prevSize );
+            const int flushed = swr_convert( swrCtx.get(), &outPtr, remaining, nullptr, 0 );
+            if ( flushed > 0 )
+                pcm.resize( prevSize + static_cast<size_t>( flushed * kPcmChannels ) );
+            else
+                pcm.resize( prevSize );
+        }
+
+        if ( pcm.empty() )
+            return DecodeResult::Failed;
+
+        // Division, not multiplication: pcm.size() * sizeof( int16_t ) can wrap a 32-bit size_t.
+        if ( pcm.size() > static_cast<size_t>( ( std::numeric_limits<ALsizei>::max )() ) / sizeof( int16_t ) )
+            return DecodeResult::Failed;
+
+        out.durationSec = static_cast<double>( pcm.size() ) / static_cast<double>( kPcmRate * kPcmChannels );
+        out.sampleRate = kPcmRate;
+        out.channels = kPcmChannels;
+        out.samples = std::move( pcm );
+        return DecodeResult::Ok;
+    }
+} // namespace
+
+MusicDecode::DecodeResult SoundManager::decodeOggToPcm(
+    const std::string& name, MusicDecode::DecodedPcm& out, const std::atomic<bool>* stopFlag )
+{
+    out.release();
+    MusicDecode::DecodeResult result = MusicDecode::DecodeResult::Failed;
     try
     {
-        rawBytes = Tools::Instance().loadResourceBytes( "resources/sounds/" + name );
+        result = decodeOggImpl( name, out, stopFlag );
     }
     catch ( const std::exception& e )
     {
         std::cerr << "Failed to read OGG resource " << name << ": " << e.what() << std::endl;
+        result = MusicDecode::DecodeResult::Failed;
+    }
+    if ( result != MusicDecode::DecodeResult::Ok )
+    {
+        out.release();
+        if ( result == MusicDecode::DecodeResult::Failed )
+            std::cerr << "Failed to decode OGG resource: " << name << std::endl;
+    }
+    return result;
+}
+
+int SoundManager::uploadPcmToBuffer( const MusicDecode::DecodedPcm& pcm, ALuint* buffer )
+{
+    if ( !buffer )
         return -1;
-    }
-
-    if ( rawBytes.empty() )
+    *buffer = 0;
+    if ( pcm.samples.empty() || pcm.channels != kPcmChannels || pcm.sampleRate <= 0 ||
+         pcm.samples.size() > static_cast<size_t>( ( std::numeric_limits<ALsizei>::max )() ) / sizeof( int16_t ) )
         return -1;
-
-    auto fail = [ &name ]() -> int {
-        std::cerr << "Failed to decode OGG resource: " << name << std::endl;
-        return -1;
-    };
-
-    // Strict destruction order: fmtCtx -> avioCtx -> reader
-    MemBufferReader reader { rawBytes.data(), rawBytes.size(), 0 };
-    constexpr int kAvioBufSize = 16384;
-    auto* avioBuf = static_cast<uint8_t*>( av_malloc( kAvioBufSize ) );
-    if ( !avioBuf )
-        return fail();
-
-    CustomAVIOContextPtr avioCtx { avio_alloc_context( avioBuf, kAvioBufSize, 0, &reader, &readMemPacket, nullptr, &seekMemPacket ) };
-    if ( !avioCtx )
-    {
-        av_free( avioBuf );
-        return fail();
-    }
-
-    AVFormatContextPtr fmtCtx { avformat_alloc_context() };
-    if ( !fmtCtx )
-        return fail();
-
-    fmtCtx->pb = avioCtx.get();
-    fmtCtx->flags |= AVFMT_FLAG_CUSTOM_IO;
-
-    // avformat_open_input frees and nulls its AVFormatContext* argument on failure; release/reset avoids double-free.
-    AVFormatContext* rawFmt = fmtCtx.release();
-    const int openRet = avformat_open_input( &rawFmt, nullptr, nullptr, nullptr );
-    fmtCtx.reset( rawFmt );
-    if ( openRet != 0 || avformat_find_stream_info( fmtCtx.get(), nullptr ) < 0 )
-        return fail();
-
-    int audioStreamIdx = -1;
-    for ( unsigned int i = 0; i < fmtCtx->nb_streams; ++i )
-    {
-        if ( fmtCtx->streams[ i ]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO )
-        {
-            audioStreamIdx = static_cast<int>( i );
-            break;
-        }
-    }
-    if ( audioStreamIdx < 0 )
-        return fail();
-
-    const AVCodecParameters* codecpar = fmtCtx->streams[ audioStreamIdx ]->codecpar;
-    const AVCodec* decoder = avcodec_find_decoder( codecpar->codec_id );
-    if ( !decoder )
-        return fail();
-
-    AVCodecContextPtr codecCtx { avcodec_alloc_context3( decoder ) };
-    if ( !codecCtx ||
-         avcodec_parameters_to_context( codecCtx.get(), codecpar ) < 0 ||
-         avcodec_open2( codecCtx.get(), decoder, nullptr ) < 0 )
-        return fail();
-
-    constexpr int kTargetRate = 44100;
-    constexpr int kTargetChannels = 2;
-
-    const int64_t inChLayout = codecCtx->channel_layout
-        ? static_cast<int64_t>( codecCtx->channel_layout )
-        : av_get_default_channel_layout( codecCtx->channels );
-
-    SwrContextPtr swrCtx { swr_alloc_set_opts(
-        nullptr,
-        AV_CH_LAYOUT_STEREO,
-        AV_SAMPLE_FMT_S16,
-        kTargetRate,
-        inChLayout,
-        codecCtx->sample_fmt,
-        codecCtx->sample_rate,
-        0,
-        nullptr ) };
-    if ( !swrCtx || swr_init( swrCtx.get() ) < 0 )
-        return fail();
-
-    AVFramePtr frame { av_frame_alloc() };
-    AVPacketPtr pkt { av_packet_alloc() };
-    if ( !frame || !pkt )
-        return fail();
-
-    std::vector<int16_t> pcm;
-    // Pre-size from the container duration (one allocation instead of repeated growth), capped so a
-    // malformed header can never request a huge allocation.
-    if ( fmtCtx->duration != AV_NOPTS_VALUE && fmtCtx->duration > 0 &&
-         codecCtx->sample_rate > 0 && codecCtx->channels > 0 )
-    {
-        constexpr int64_t kMaxReserveSamples = 16 * 1024 * 1024;
-        const int64_t frames = av_rescale( fmtCtx->duration, kTargetRate, AV_TIME_BASE );
-        if ( frames > 0 && frames <= kMaxReserveSamples / kTargetChannels )
-            pcm.reserve( static_cast<size_t>( ( frames + kTargetRate / 10 ) * kTargetChannels ) );
-    }
-    auto drainFrames = [ & ]() {
-        while ( avcodec_receive_frame( codecCtx.get(), frame.get() ) == 0 )
-        {
-            const int outSamples = static_cast<int>( av_rescale_rnd(
-                swr_get_delay( swrCtx.get(), codecCtx->sample_rate ) + frame->nb_samples,
-                kTargetRate,
-                codecCtx->sample_rate,
-                AV_ROUND_UP ) );
-            if ( outSamples <= 0 )
-                continue;
-
-            const size_t prevSize = pcm.size();
-            pcm.resize( prevSize + static_cast<size_t>( outSamples * kTargetChannels ) );
-            uint8_t* outPtr = reinterpret_cast<uint8_t*>( pcm.data() + prevSize );
-            const int converted = swr_convert(
-                swrCtx.get(),
-                &outPtr,
-                outSamples,
-                const_cast<const uint8_t**>( frame->extended_data ),
-                frame->nb_samples );
-            if ( converted > 0 )
-                pcm.resize( prevSize + static_cast<size_t>( converted * kTargetChannels ) );
-            else
-                pcm.resize( prevSize );
-            av_frame_unref( frame.get() );
-        }
-    };
-
-    while ( av_read_frame( fmtCtx.get(), pkt.get() ) >= 0 )
-    {
-        if ( pkt->stream_index == audioStreamIdx )
-        {
-            if ( avcodec_send_packet( codecCtx.get(), pkt.get() ) >= 0 )
-                drainFrames();
-        }
-        av_packet_unref( pkt.get() );
-    }
-
-    // Flush decoder and resampler
-    avcodec_send_packet( codecCtx.get(), nullptr );
-    drainFrames();
-
-    const int remaining = static_cast<int>( swr_get_delay( swrCtx.get(), kTargetRate ) );
-    if ( remaining > 0 )
-    {
-        const size_t prevSize = pcm.size();
-        pcm.resize( prevSize + static_cast<size_t>( remaining * kTargetChannels ) );
-        uint8_t* outPtr = reinterpret_cast<uint8_t*>( pcm.data() + prevSize );
-        const int flushed = swr_convert( swrCtx.get(), &outPtr, remaining, nullptr, 0 );
-        if ( flushed > 0 )
-            pcm.resize( prevSize + static_cast<size_t>( flushed * kTargetChannels ) );
-        else
-            pcm.resize( prevSize );
-    }
-
-    if ( pcm.empty() )
-        return fail();
-
-    // Division, not multiplication: pcm.size() * sizeof( int16_t ) can wrap a 32-bit size_t.
-    if ( pcm.size() > static_cast<size_t>( ( std::numeric_limits<ALsizei>::max )() ) / sizeof( int16_t ) )
-        return fail();
 
     // Called directly (no alec): in Debug builds alec consumes alGetError(), hiding the result below.
     (void)alGetError();
-    *buffer = 0;
     alGenBuffers( 1, buffer );
     if ( *buffer != 0 )
     {
         alBufferData(
             *buffer,
             AL_FORMAT_STEREO16,
-            pcm.data(),
-            static_cast<ALsizei>( pcm.size() * sizeof( int16_t ) ),
-            kTargetRate );
+            pcm.samples.data(),
+            static_cast<ALsizei>( pcm.samples.size() * sizeof( int16_t ) ),
+            pcm.sampleRate );
     }
     const ALenum alErr = alGetError(); // always read: also clears the error state
     if ( *buffer == 0 || alErr != AL_NO_ERROR )
@@ -425,10 +475,27 @@ int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer, double
         if ( *buffer != 0 )
             alDeleteBuffers( 1, buffer );
         *buffer = 0;
-        return fail();
+        return -1;
+    }
+    return 0;
+}
+
+int SoundManager::loadOggBuffer( const std::string& name, ALuint* buffer, double* outDurationSec )
+{
+    if ( !buffer )
+        return -1;
+    *buffer = 0;
+
+    MusicDecode::DecodedPcm pcm;
+    if ( decodeOggToPcm( name, pcm ) != MusicDecode::DecodeResult::Ok )
+        return -1;
+    if ( uploadPcmToBuffer( pcm, buffer ) != 0 )
+    {
+        std::cerr << "Failed to upload OGG resource: " << name << std::endl;
+        return -1;
     }
     if ( outDurationSec )
-        *outDurationSec = static_cast<double>( pcm.size() ) / static_cast<double>( kTargetRate * kTargetChannels );
+        *outDurationSec = pcm.durationSec;
     return 0;
 }
 
@@ -490,8 +557,110 @@ int SoundManager::init()
                 m_voiceLoadFailed[ i ] = true;
             }
         }
+
+        // Last: the music pre-decoder (unit tests decode on demand on the calling thread instead).
+        startMusicDecodeThread();
     } );
     return 0;
+}
+
+void SoundManager::startMusicDecodeThread()
+{
+#ifndef WXFORTRESS_TESTING
+    if ( m_musicDecodeThread.joinable() )
+        return;
+    try
+    {
+        m_musicDecodeThread = std::thread( &SoundManager::musicDecodeWorker, this );
+    }
+    catch ( const std::system_error& e )
+    {
+        // No worker: every track is decoded on demand on the main thread, as before.
+        std::cerr << "Music pre-decode thread unavailable: " << e.what() << std::endl;
+    }
+#endif
+}
+
+void SoundManager::stopMusicDecodeThread() noexcept
+{
+    m_musicSlots.requestStop();
+    if ( m_musicDecodeThread.joinable() )
+        m_musicDecodeThread.join();
+}
+
+void SoundManager::musicDecodeWorker()
+{
+    // Decodes only (FFmpeg contexts private to this call, resource bytes via the mutex-guarded
+    // Tools::loadResourceBytes); every OpenAL call stays on the main thread.
+    size_t slot = 0;
+    while ( m_musicSlots.claimNext( slot ) )
+    {
+        MusicDecode::DecodedPcm pcm;
+        MusicDecode::DecodeResult result = MusicDecode::DecodeResult::Failed;
+        try
+        {
+            result = decodeOggToPcm( kMusicFiles[ slot ], pcm, &m_musicSlots.stopFlag() );
+        }
+        catch ( const std::exception& e )
+        {
+            std::cerr << "Music pre-decode failed for " << kMusicFiles[ slot ] << ": " << e.what() << std::endl;
+            result = MusicDecode::DecodeResult::Failed;
+        }
+        if ( result == MusicDecode::DecodeResult::Aborted )
+        {
+            m_musicSlots.abandon( slot );
+            break;
+        }
+        m_musicSlots.publish( slot, result == MusicDecode::DecodeResult::Ok, std::move( pcm ) );
+    }
+}
+
+ALuint SoundManager::ensureMusicBuffer( size_t slot )
+{
+    if ( slot >= kMusicSlotCount )
+        return 0;
+    if ( m_musicBuffers[ slot ] != 0 )
+        return m_musicBuffers[ slot ];
+
+    MusicDecode::DecodedPcm pcm;
+    const MusicDecode::Acquire acquired = m_musicSlots.acquire( slot, pcm );
+    if ( acquired == MusicDecode::Acquire::Uploaded )
+        return m_musicBuffers[ slot ];
+    if ( acquired != MusicDecode::Acquire::Ready && acquired != MusicDecode::Acquire::Claimed )
+        return 0; // Failed, or shutting down
+
+    // The slot is ours now: however this ends (exceptions included), it must leave Decoding, or a
+    // later acquire() of the same track would wait for a decode that never finishes.
+    auto resolveAsFailed = makeScopeExit( [ this, slot ]() { m_musicSlots.finishUpload( slot, false ); } );
+
+    // Claimed: the worker has not reached this track yet, decode it here once (it now skips it).
+    if ( acquired == MusicDecode::Acquire::Claimed &&
+         decodeOggToPcm( kMusicFiles[ slot ], pcm ) != MusicDecode::DecodeResult::Ok )
+        return 0;
+
+    const bool uploaded = uploadPcmToBuffer( pcm, &m_musicBuffers[ slot ] ) == 0;
+    pcm.release(); // the samples live in the OpenAL buffer now
+    resolveAsFailed.dismiss();
+    m_musicSlots.finishUpload( slot, uploaded );
+    if ( !uploaded )
+    {
+        std::cerr << "Failed to upload music track: " << kMusicFiles[ slot ] << std::endl;
+        m_musicBuffers[ slot ] = 0;
+    }
+    return m_musicBuffers[ slot ];
+}
+
+void SoundManager::uploadOneReadyMusicTrack()
+{
+    size_t slot = 0;
+    MusicDecode::DecodedPcm pcm;
+    if ( !m_musicSlots.takeAnyReady( slot, pcm, kMaxIdleUploadBytes ) )
+        return;
+    const bool uploaded = uploadPcmToBuffer( pcm, &m_musicBuffers[ slot ] ) == 0;
+    pcm.release(); // the PCM copy lives in the OpenAL buffer now
+    m_musicSlots.finishUpload( slot, uploaded );
+    if ( !uploaded )
+        m_musicBuffers[ slot ] = 0;
 }
 
 ALuint SoundManager::getFreeStereoSource() const
@@ -529,6 +698,8 @@ void SoundManager::cleanSources()
     }
     m_launchSource = 0;
     m_fanfareSource = 0;
+    m_fanfareIsBallLost = false;
+    m_ballLostBlockRemainingSec = 0.0;
     m_voiceGate.cancelPending();
 }
 
@@ -603,16 +774,13 @@ void SoundManager::playMusic( unsigned short level )
     if ( m_musicPlaying && !m_musicGain.inHelpMusic && !m_musicGain.inVictoryMusic && m_currentMusicTrack == trackNum )
         return;
 
-    // Lazy-decode level music track on first use (keeps startup instant)
-    if ( m_musicBuffers[ trackIdx ] == 0 )
-    {
-        const std::string filename = "music_level_" + std::to_string( trackNum ) + ".ogg";
-        if ( loadOggBuffer( filename, &m_musicBuffers[ trackIdx ] ) != 0 )
-            return;
-    }
+    // Pre-decoded in the background; decoded here only if the worker has not reached it yet.
+    const ALuint buffer = ensureMusicBuffer( trackIdx );
+    if ( buffer == 0 )
+        return;
 
     m_currentMusicTrack = trackNum;
-    startMusicTrack( m_musicBuffers[ trackIdx ], false, false );
+    startMusicTrack( buffer, false, false );
 }
 
 void SoundManager::playHelpMusic()
@@ -624,13 +792,11 @@ void SoundManager::playHelpMusic()
     if ( m_musicPlaying && m_musicGain.inHelpMusic )
         return;
 
-    if ( m_helpMusicBuffer == 0 )
-    {
-        if ( loadOggBuffer( "music_lab_help.ogg", &m_helpMusicBuffer ) != 0 )
-            return;
-    }
+    const ALuint buffer = ensureMusicBuffer( kHelpMusicSlot );
+    if ( buffer == 0 )
+        return;
 
-    startMusicTrack( m_helpMusicBuffer, true, false );
+    startMusicTrack( buffer, true, false );
 }
 
 void SoundManager::playVictoryMusic()
@@ -641,13 +807,11 @@ void SoundManager::playVictoryMusic()
     if ( m_musicPlaying && m_musicGain.inVictoryMusic )
         return;
 
-    if ( m_victoryMusicBuffer == 0 )
-    {
-        if ( loadOggBuffer( "music_victory.ogg", &m_victoryMusicBuffer ) != 0 )
-            return;
-    }
+    const ALuint buffer = ensureMusicBuffer( kVictoryMusicSlot );
+    if ( buffer == 0 )
+        return;
 
-    startMusicTrack( m_victoryMusicBuffer, false, true );
+    startMusicTrack( buffer, false, true );
 }
 
 void SoundManager::stopMusic()
@@ -662,6 +826,7 @@ void SoundManager::stopMusic()
     m_musicGain.inVictoryMusic = false;
     m_musicGain.resonanceScale = 1.0f;
     m_currentMusicTrack = 0;
+    m_ballLostBlockRemainingSec = 0.0;
 }
 
 void SoundManager::setMusicDucked( bool ducked )
@@ -713,6 +878,7 @@ void SoundManager::toggleMusicMute()
 void SoundManager::updateMusic( double dtSec )
 {
     // Voice gate first: deferred voices (breach, stage verdict) fire even with music muted / stopped.
+    CuratorVoice::stepVoiceBlockTimer( m_ballLostBlockRemainingSec, dtSec );
     m_voiceGate.step( dtSec );
     if ( m_voiceGate.hasPending && m_voiceSource != 0 )
     {
@@ -720,6 +886,8 @@ void SoundManager::updateMusic( double dtSec )
         if ( m_voiceGate.popReadyPending( isCuratorVoicePlaying(), isBlockingSfxPlaying(), id ) )
             startCuratorVoiceNow( id );
     }
+
+    uploadOneReadyMusicTrack();
 
     if ( !m_musicPlaying || m_musicSource == 0 )
     {
@@ -761,16 +929,29 @@ void SoundManager::playPong( float pitch )
     playStereoSource( sfxBuffer( SfxId::Pong ), 0.25f, pitch );
 }
 
+void SoundManager::quietVoiceForLaunchAudio()
+{
+    // A pending Breach / stage verdict survives a fast restart and plays once the launch audio clears.
+    m_voiceGate.cancelPendingBelow( CuratorVoice::Priority::High );
+    if ( m_voiceSource != 0 &&
+         CuratorVoice::launchAudioStopsVoice( isCuratorVoicePlaying(), m_voiceGate.activePriority ) )
+    {
+        alec( alSourceStop( m_voiceSource ) );
+        alec( alSourcei( m_voiceSource, AL_BUFFER, 0 ) );
+        m_musicGain.voiceDuckRemaining = 0.0;
+    }
+}
+
 void SoundManager::playSiren()
 {
-    stopCuratorVoice();
+    quietVoiceForLaunchAudio();
     duckMusicTemporarily( 2.1 );
     m_launchSource = playStereoSource( sfxBuffer( SfxId::Launch ), 0.5f );
 }
 
 void SoundManager::playCountdown()
 {
-    stopCuratorVoice();
+    quietVoiceForLaunchAudio();
     duckMusicTemporarily( 1.1 );
     m_launchSource = playStereoSource( sfxBuffer( SfxId::Countdown ), 0.5f );
 }
@@ -803,6 +984,8 @@ void SoundManager::playLevelComplete()
 {
     stopCuratorVoice();
     duckMusicTemporarily( 5.2 );
+    m_fanfareIsBallLost = false;
+    m_ballLostBlockRemainingSec = 0.0;
     m_fanfareSource = playStereoSource( sfxBuffer( SfxId::LevelComplete ), 0.5f );
 }
 
@@ -811,6 +994,8 @@ void SoundManager::playBallLost()
     stopCuratorVoice();
     duckMusicTemporarily( 3.4 );
     m_fanfareSource = playStereoSource( sfxBuffer( SfxId::BallLost ) );
+    m_fanfareIsBallLost = m_fanfareSource != 0;
+    m_ballLostBlockRemainingSec = m_fanfareIsBallLost ? CuratorVoice::kBallLostVoiceBlockSec : 0.0;
 }
 
 void SoundManager::playCharShow()
@@ -840,7 +1025,8 @@ bool SoundManager::isCuratorVoicePlaying() const
 
 bool SoundManager::isBlockingSfxPlaying() const
 {
-    return isSourcePlaying( m_launchSource ) || isSourcePlaying( m_fanfareSource );
+    return isSourcePlaying( m_launchSource ) ||
+        CuratorVoice::fanfareBlocksVoice( isSourcePlaying( m_fanfareSource ), m_fanfareIsBallLost, m_ballLostBlockRemainingSec );
 }
 
 void SoundManager::playCuratorVoice( CuratorVoiceId id )

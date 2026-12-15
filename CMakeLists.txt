@@ -312,6 +312,14 @@ if( WIN32 )
                 $<TARGET_FILE_DIR:${PROJECT_NAME}>
         )
    endforeach( dll_file ffmpeg_dlls )
+
+    # OpenAL Soft reads <exe dir>\alsoft.ini on Windows: low-latency WASAPI shared-mode buffering
+    # (2 x 10 ms periods). Shipped next to wxFortress.exe, never packed into wxFortress.dat.
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            ${PROJECT_SOURCE_DIR}/resources/config/alsoft.ini
+            $<TARGET_FILE_DIR:${PROJECT_NAME}>/alsoft.ini
+    )
 endif()
 
 # pack resources
