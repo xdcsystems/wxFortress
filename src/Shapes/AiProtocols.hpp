@@ -10,6 +10,7 @@
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
 #include <glm/trigonometric.hpp>
 
 #include "BallPhysics.hpp"
@@ -244,6 +245,8 @@ namespace AiProtocols
         return kind == ProtocolKind::OverheatPierce || kind == ProtocolKind::LimiterOff;
     }
 
+    inline constexpr std::size_t kCapsuleAtlasColumns = 4u;
+
     inline glm::vec3 capsuleTint( ProtocolKind kind ) noexcept
     {
         switch ( kind )
@@ -253,6 +256,21 @@ namespace AiProtocols
             case ProtocolKind::MagLock:        return { 0.40f, 1.00f, 0.58f };
             case ProtocolKind::LimiterOff:     return { 1.00f, 0.90f, 0.28f };
             default:                           return { 1.00f, 1.00f, 1.00f };
+        }
+    }
+
+    // Normalized top-down UV sub-rect (uOffset, vOffset, uScale, vScale) inside
+    // resources/images/ProtocolCapsule.png ([Split | OverheatPierce | MagLock | LimiterOff]).
+    inline glm::vec4 capsuleUvRect( ProtocolKind kind ) noexcept
+    {
+        constexpr float kColWidth = 1.0f / static_cast<float>( kCapsuleAtlasColumns );
+        switch ( kind )
+        {
+            case ProtocolKind::Split:          return { 0.0f * kColWidth, 0.0f, kColWidth, 1.0f };
+            case ProtocolKind::OverheatPierce: return { 1.0f * kColWidth, 0.0f, kColWidth, 1.0f };
+            case ProtocolKind::MagLock:        return { 2.0f * kColWidth, 0.0f, kColWidth, 1.0f };
+            case ProtocolKind::LimiterOff:     return { 3.0f * kColWidth, 0.0f, kColWidth, 1.0f };
+            default:                           return { 0.0f,             0.0f, kColWidth, 1.0f };
         }
     }
 

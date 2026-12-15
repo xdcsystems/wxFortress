@@ -20,6 +20,7 @@
 
 // Forward declarations
 class SpriteRenderer;
+class Texture2D;
 
 namespace Shapes
 {
@@ -132,6 +133,7 @@ namespace Shapes
             void initBallVelocity();
             void resetRoundTransients() noexcept;
             void dropDryBounceCapsule();
+            void stepOrbPlasma( float dtSec, bool emitWake );
             void updatePaddleInput( float dtSec, int remainingSteps = 1 );
             Physics::Aabb updateBallPosition( const Physics::Aabb& boardBounds, bool syncPrev = false );
             void activateProtocol( AiProtocols::ProtocolKind kind );
@@ -194,7 +196,6 @@ namespace Shapes
             float m_prevPaddleX { 0.0f };
             float m_renderAlpha { 1.0f };
             float m_particleSpawnAccum { 0.0f };
-            std::size_t m_particleOrbCursor { 0u };
             std::vector<Physics::BallState> m_robotBallScratch;
             std::vector<Physics::BrickItem> m_physBricks;
             bool m_physBricksDirty { true };     // m_physBricks must be rebuilt from m_bricks
@@ -207,6 +208,7 @@ namespace Shapes
             std::shared_ptr<Board> m_board;
             std::shared_ptr<Bricks> m_bricks;
             std::shared_ptr<Explosions> m_explosions;
+            std::shared_ptr<Texture2D> m_capsuleSprite;
 
             particlesPtr m_particles;
             rendererPtr m_renderer;

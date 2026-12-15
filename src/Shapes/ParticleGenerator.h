@@ -17,14 +17,26 @@ namespace Shapes
 {
     class Base;
 
-    // Represents a single particle and its state
+    // Represents a single oriented particle (plasma sheath/filament/wake or fixed-hue burst)
     struct Particle
     {
-        glm::vec2 Position, Velocity;
-        glm::vec4 Color;
-        float     Life;
+        glm::vec2 Position { 0.f, 0.f };
+        glm::vec2 Velocity { 0.f, 0.f };
+        glm::vec2 Dir { 1.f, 0.f };
+        glm::vec4 Color { 1.f, 1.f, 1.f, 1.f };
+        float     Life { 0.f };
+        float     MaxLife { 1.f };
+        float     Length { 10.f };
+        float     Width { 10.f };
+        float     FadeRate { 2.5f };
+        float     CoolOffset { 0.f };
+        float     Alpha0 { 1.f };
+        float     Intensity { 1.f };
+        float     WidthGrowRate { 0.f };
+        bool      IsPlasma { false };
+        bool      IsWake { false };
 
-        Particle() : Position( 0.f ), Velocity( 0.f ), Color( 1.f ), Life( 0.f ) {}
+        Particle() = default;
     };
 
 
@@ -46,6 +58,9 @@ namespace Shapes
             // update all particles
             void update( float dt, const basePtr &object, unsigned int newParticles, glm::vec2 offset = glm::vec2( 0.f, 0.f ) );
             void spawnTrail( const glm::vec2& pos, const glm::vec2& vel, unsigned int newParticles, glm::vec2 offset = glm::vec2( 0.f, 0.f ) );
+            // Spawn one 120 Hz step of physical Debye plasma sheath, coronal filaments, and
+            // velocity-coupled boundary-layer separation slipstream around a plasma orb.
+            void spawnPlasmaOrb( const glm::vec2& center, const glm::vec2& vel, float orbRadius, bool emitWake );
             void stepParticles( float dt );
 
             // spawn a directional GPU spark burst (e.g. Skill Shot edge flash)
@@ -71,6 +86,9 @@ namespace Shapes
             std::array<GlBuffer, kVboRingSize> m_VBOs;
             size_t m_vboIdx { 0 };
             size_t m_lastUsedParticle { 0 };
+            float m_shellAngle { 0.0f };
+            float m_shedSide { 1.0f };
+            unsigned int m_plasmaStepCount { 0u };
 
             struct ParticleVertex
             {
