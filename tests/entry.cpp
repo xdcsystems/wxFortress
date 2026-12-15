@@ -12,6 +12,7 @@
 #include <wx/wx.h>
 #endif
 
+#include <cstdint>
 #include <thread>
 #include <vector>
 
@@ -85,6 +86,34 @@ TEST_F( TestFortress, Tools_LoadLevel_AllLevelsAndStageComplete )
     }
 
     EXPECT_THROW( Tools::Instance().loadLevel( "resources/levels.txt", 6 ), stage_complete_exception );
+}
+
+TEST_F( TestFortress, Tools_VisualAssetsPackedAndValidPng )
+{
+    ASSERT_NO_THROW( Tools::Instance().loadResources() );
+
+    const auto checkPng = []( const std::string& path, uint32_t expectedW, uint32_t expectedH )
+    {
+        const auto bytes = Tools::Instance().loadResourceBytes( path );
+        ASSERT_GE( bytes.size(), 24u ) << path;
+        // Standard 8-byte PNG signature + IHDR chunk (width/height at bytes 16..23 big-endian)
+        static constexpr uint8_t kPngSig[ 8 ] = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+        for ( size_t i = 0; i < 8u; ++i )
+            EXPECT_EQ( bytes[ i ], kPngSig[ i ] ) << path;
+        const uint32_t w = ( static_cast<uint32_t>( bytes[ 16 ] ) << 24 ) |
+                           ( static_cast<uint32_t>( bytes[ 17 ] ) << 16 ) |
+                           ( static_cast<uint32_t>( bytes[ 18 ] ) << 8 ) |
+                           static_cast<uint32_t>( bytes[ 19 ] );
+        const uint32_t h = ( static_cast<uint32_t>( bytes[ 20 ] ) << 24 ) |
+                           ( static_cast<uint32_t>( bytes[ 21 ] ) << 16 ) |
+                           ( static_cast<uint32_t>( bytes[ 22 ] ) << 8 ) |
+                           static_cast<uint32_t>( bytes[ 23 ] );
+        EXPECT_EQ( w, expectedW ) << path;
+        EXPECT_EQ( h, expectedH ) << path;
+    };
+
+    checkPng( "resources/images/Particle.png", 32u, 32u );
+    checkPng( "resources/images/ProtocolCapsule.png", 224u, 20u );
 }
 
 TEST_F( TestFortress, Frame_Creation )

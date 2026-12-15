@@ -28,7 +28,9 @@
 #include "Explosions.h"
 #include "LevelArchitect.hpp"
 #include "ParticleGenerator.h"
+#include "Renderer/ResourceManager.h"
 #include "Renderer/SpriteRenderer.h"
+#include "Renderer/Texture.h"
 #include "RobotTactics.hpp"
 #include "ShapesManager.h"
 
@@ -66,9 +68,12 @@ ShapesManager::ShapesManager( wxWindow* parent, const rendererPtr& spriteRendere
     m_board = std::make_shared<Board>();
     m_bricks = std::make_shared<Bricks>();
     m_explosions = std::make_shared<Explosions>();
+    m_capsuleSprite = ResourceManager::LoadTexture(
+        "resources/images/ProtocolCapsule.png",
+        "protocol_capsule" );
 
-    // set render-specific controls
-    m_particles = std::make_shared<ParticleGenerator>( 500 );
+    // set render-specific controls (640 slots cover 3 high-speed plasma orbs + concurrent bursts)
+    m_particles = std::make_shared<ParticleGenerator>( 640 );
 
     BallInstance primary {};
     primary.state.radius = m_ball->radius();
@@ -413,6 +418,28 @@ void ShapesManager::dropDryBounceCapsule()
         glm::vec4( AiProtocols::capsuleTint( kind ), 1.0f ) );
 }
 
+void ShapesManager::stepOrbPlasma( float dtSec, bool emitWake )
+{
+    // Advance existing particles to the current step BEFORE spawning fresh sheath/wake elements
+    // at the orb's current position (prevents newly spawned bow arcs from stepping ahead of the nose).
+    m_particles->stepParticles( dtSec );
+    if ( !m_isRoundCompleted && !m_balls.empty() )
+    {
+        m_particleSpawnAccum += dtSec * 120.0f;
+        const unsigned int totalSteps = static_cast<unsigned int>( m_particleSpawnAccum );
+        m_particleSpawnAccum -= static_cast<float>( totalSteps );
+        if ( totalSteps > 0u )
+        {
+            const float r = m_ball->radius();
+            for ( unsigned int s = 0u; s < totalSteps; ++s )
+            {
+                for ( const auto& orb : m_balls )
+                    m_particles->spawnPlasmaOrb( orb.state.center, orb.state.vel, r, emitWake && !orb.magLocked );
+            }
+        }
+    }
+}
+
 Physics::Aabb ShapesManager::updateBallPosition( const Physics::Aabb& boardBounds, bool syncPrev )
 {
     if ( m_size.x < 1 || m_size.y < 1 )
@@ -539,7 +566,6 @@ void ShapesManager::stop()
     m_isRoundCompleted = false;
     m_hasMouseTarget = false;
     m_particleSpawnAccum = 0.0f;
-    m_particleOrbCursor = 0u;
     m_paddleState.speed = 0.0f;
     resetRoundTransients();
 
@@ -1171,29 +1197,12 @@ void ShapesManager::update( double deltaTimeSec, int remainingSteps )
             }
         }
 
-        // Spawn particles at a capped 120 particles/sec round-robin across all active orbs (0 extra GPU load)
-        if ( !m_isRoundCompleted )
-        {
-            m_particleSpawnAccum += dtSec * 120.0f;
-            const unsigned int totalSpawn = static_cast<unsigned int>( m_particleSpawnAccum );
-            m_particleSpawnAccum -= static_cast<float>( totalSpawn );
-            if ( totalSpawn > 0u && !m_balls.empty() )
-            {
-                const float r = m_ball->radius();
-                const glm::vec2 offset( r / 2.0f );
-                for ( unsigned int s = 0u; s < totalSpawn; ++s )
-                {
-                    const auto& b = m_balls[ ( m_particleOrbCursor++ ) % m_balls.size() ];
-                    if ( !b.magLocked )
-                        m_particles->spawnTrail( b.state.center - glm::vec2( r ), b.state.vel, 1u, offset );
-                }
-            }
-        }
-        m_particles->stepParticles( dtSec );
+        stepOrbPlasma( dtSec, true );
     }
     else if ( isStopped() )
     {
         updateBallPosition( m_board->bounds(), false );
+        stepOrbPlasma( dtSec, false );
     }
 }
 
@@ -1241,26 +1250,42 @@ void ShapesManager::renderFrame()
         m_board->draw( m_renderer );
     }
 
-    if ( isRunning() )
-    {
-        m_particles->draw();
-        m_renderer->selectShader();
-    }
+    // Render plasma shell (even at rest / pause) and volumetric trail behind orbs
+    m_particles->draw();
+    m_renderer->selectShader();
 
     if ( !m_isRoundCompleted )
     {
         m_bricks->draw( m_renderer );
 
-        // Falling AI protocol capsules (GPU-first: reuses SimpleBoard texture + single SpriteRenderer VBO)
-        for ( const auto& cap : m_capsules )
+        // Falling AI protocol capsules (GPU-first: dedicated 4-cell atlas + single SpriteRenderer VBO)
+        if ( !m_capsules.empty() )
         {
-            if ( !cap.active )
-                continue;
-            m_board->drawRectTinted(
-                m_renderer,
-                { cap.box.x, cap.box.y },
-                { cap.box.w, cap.box.h },
-                AiProtocols::capsuleTint( cap.kind ) );
+            const bool useCapsuleAtlas = ( m_capsuleSprite && m_capsuleSprite->ID != 0 && m_capsuleSprite->Width > 0 );
+            if ( useCapsuleAtlas )
+                m_capsuleSprite->bind();
+
+            for ( const auto& cap : m_capsules )
+            {
+                if ( !cap.active )
+                    continue;
+                if ( useCapsuleAtlas )
+                {
+                    m_renderer->drawSprite(
+                        { cap.box.x, cap.box.y },
+                        { cap.box.w, cap.box.h },
+                        { 1.0f, 1.0f, 1.0f },
+                        AiProtocols::capsuleUvRect( cap.kind ) );
+                }
+                else
+                {
+                    m_board->drawRectTinted(
+                        m_renderer,
+                        { cap.box.x, cap.box.y },
+                        { cap.box.w, cap.box.h },
+                        AiProtocols::capsuleTint( cap.kind ) );
+                }
+            }
         }
 
         // Active plasma orbs (1..3 balls) with protocol tint

@@ -6,6 +6,7 @@
 
 #include "AiProtocols.hpp"
 #include "BallPhysics.hpp"
+#include "PlasmaPhysics.hpp"
 #include "Resonance.hpp"
 
 using namespace Shapes::Physics;
@@ -301,4 +302,68 @@ TEST( AiProtocolsTest, RiskyActiveTracksPierceOverheatAndLimiterOnly )
     st.reset();
     st.limiterRemainingSec = std::numeric_limits<float>::quiet_NaN();
     EXPECT_FALSE( st.isRiskyActive() );
+}
+
+TEST( AiProtocolsTest, CapsuleUvRectMapsAllFourProtocolsWithoutOverlap )
+{
+    using AiProtocols::ProtocolKind;
+    const ProtocolKind kinds[ AiProtocols::kCapsuleAtlasColumns ] = {
+        ProtocolKind::Split,
+        ProtocolKind::OverheatPierce,
+        ProtocolKind::MagLock,
+        ProtocolKind::LimiterOff,
+    };
+
+    float totalWidth = 0.0f;
+    for ( std::size_t i = 0u; i < AiProtocols::kCapsuleAtlasColumns; ++i )
+    {
+        const glm::vec4 uv = AiProtocols::capsuleUvRect( kinds[ i ] );
+        EXPECT_FLOAT_EQ( uv.x, static_cast<float>( i ) * 0.25f );
+        EXPECT_FLOAT_EQ( uv.y, 0.0f );
+        EXPECT_FLOAT_EQ( uv.z, 0.25f );
+        EXPECT_FLOAT_EQ( uv.w, 1.0f );
+        EXPECT_GE( uv.x, 0.0f );
+        EXPECT_LE( uv.x + uv.z, 1.0f + 1e-6f );
+        totalWidth += uv.z;
+    }
+    EXPECT_FLOAT_EQ( totalWidth, 1.0f );
+
+    // Fallback for ProtocolKind::None stays inside [0, 1].
+    const glm::vec4 noneUv = AiProtocols::capsuleUvRect( ProtocolKind::None );
+    EXPECT_GE( noneUv.x, 0.0f );
+    EXPECT_GT( noneUv.z, 0.0f );
+    EXPECT_LE( noneUv.x + noneUv.z, 1.0f + 1e-6f );
+    EXPECT_FLOAT_EQ( noneUv.w, 1.0f );
+}
+
+TEST( PlasmaPhysicsTest, SpeedFactorSeparationAndRecombinationSpectrum )
+{
+    EXPECT_FLOAT_EQ( PlasmaPhysics::normalizedSpeedFactor( 0.0f ), 0.0f );
+    EXPECT_FLOAT_EQ( PlasmaPhysics::normalizedSpeedFactor( -100.0f ), 0.0f );
+    EXPECT_FLOAT_EQ( PlasmaPhysics::normalizedSpeedFactor( std::numeric_limits<float>::quiet_NaN() ), 0.0f );
+    EXPECT_GT( PlasmaPhysics::normalizedSpeedFactor( 245.0f ), 0.4f );
+    EXPECT_FLOAT_EQ( PlasmaPhysics::normalizedSpeedFactor( 600.0f ), 1.0f );
+
+    // Separation point shifts aft monotonically from ~82 deg (low speed) to ~108 deg (high speed).
+    const float sepLow = PlasmaPhysics::separationAngleRad( 0.0f );
+    const float sepHigh = PlasmaPhysics::separationAngleRad( 1.0f );
+    EXPECT_GT( sepLow, 1.40f );
+    EXPECT_LT( sepLow, 1.46f );
+    EXPECT_GT( sepHigh, sepLow );
+    EXPECT_LT( sepHigh, 1.92f );
+
+    // Recombination spectrum cools from hot blue-white (t=0) -> cyan-blue (0.25) -> deep blue/violet (1.0).
+    const glm::vec3 hot = PlasmaPhysics::recombinationRgb( 0.0f, 1.0f );
+    const glm::vec3 mid = PlasmaPhysics::recombinationRgb( 0.25f, 1.0f );
+    const glm::vec3 far = PlasmaPhysics::recombinationRgb( 1.0f, 1.0f );
+    EXPECT_GT( hot.r, mid.r );
+    EXPECT_GT( mid.g, far.g );
+    EXPECT_GT( mid.b, mid.r );
+    EXPECT_GT( far.b, far.g );
+
+    // NaN / negative intensity safety.
+    const glm::vec3 safeNan = PlasmaPhysics::recombinationRgb( std::numeric_limits<float>::quiet_NaN(), -1.0f );
+    EXPECT_FLOAT_EQ( safeNan.r, 0.0f );
+    EXPECT_FLOAT_EQ( safeNan.g, 0.0f );
+    EXPECT_FLOAT_EQ( safeNan.b, 0.0f );
 }
